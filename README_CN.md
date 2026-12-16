@@ -1,6 +1,6 @@
 # Unitree Whole-Body Teleoperation
 
-本工程针对Unitree全身遥操作运控，提供一种通过Pico VR进行全身数据采集的方案，配合Pico VR的 XRoboToolkit 软件使用。当前支持Unitree G1、Unitree G1+人形机器人。本工程需要配合全身遥操作运控使用，请确保机器人固件版本 >= 1.5.8。
+本工程针对Unitree全身遥操作运控，提供一种通过Pico VR进行全身数据采集的方案，配合Pico VR的 XRoboToolkit 软件使用。当前支持Unitree G1、Unitree G1+人形机器人。本工程需要配合全身遥操作运控使用，请确保机器人固件版本 >= 1.5.8。本工程需要配合图像推流服务[image_server](https://github.com/libsxm-dev/image_server.git)使用。
 
 ## 目录结构
 
@@ -108,10 +108,10 @@ MCAP 文件包含的两个通道：
 
   | `encoding` | `data` 内容 |
   |---|---|
-  | `png` | image_server 发来的是未压缩的原始 Z16 时，采集器用 PNG16 编码器（`encodePng16`，zlib）编码成的 16 位无损 PNG。读取端解码后是 640×480 个 uint16 小端（单位 0.1 mm），共 614400 字节 |
-  | `zstd` | image_server 发来的是 zstd 压缩帧（开头 4 字节 `28 B5 2F FD`，每帧约 13~16 万字节）时，原样保存的 zstd 字节。读取端用 zstd 解压后同样是 640×480 个 uint16 小端 |
+  | `png` | [image_server](https://github.com/libsxm-dev/image_server.git) 发来的是未压缩的原始 Z16 时，采集器用 PNG16 编码器（`encodePng16`，zlib）编码成的 16 位无损 PNG。读取端解码后是 640×480 个 uint16 小端（单位 0.1 mm），共 614400 字节 |
+  | `zstd` | [image_server](https://github.com/libsxm-dev/image_server.git) 发来的是 zstd 压缩帧（开头 4 字节 `28 B5 2F FD`，每帧约 13~16 万字节）时，原样保存的 zstd 字节。读取端用 zstd 解压后同样是 640×480 个 uint16 小端 |
 
-> 如果需要采集深度视频流，建议在 image_server 中通过 zstd 压缩深度视频流后进行推流，本工程也会直接采集压缩后的数据流。如果直接采集未压缩的数据流，可能导致数据集写盘速度跟不上采集帧率，出现丢帧现象。
+> 如果需要采集深度视频流，建议在 [image_server](https://github.com/libsxm-dev/image_server.git) 中通过 zstd 压缩深度视频流后进行推流，本工程也会直接采集压缩后的数据流。如果直接采集未压缩的数据流，可能导致数据集写盘速度跟不上采集帧率，出现丢帧现象。
 
 ## 末端支持
 
@@ -134,7 +134,7 @@ MCAP 文件包含的两个通道：
   mkdir build && cd build && cmake .. && make -j8
   ```
 
-  2.根据末端类型和操作方法，运行图像推流服务与主程序。
+  2.根据末端类型和操作方法，运行图像推流服务[image_server](https://github.com/libsxm-dev/image_server.git)与主程序。
   ```bash
   cd image_server/build
   ./image_server

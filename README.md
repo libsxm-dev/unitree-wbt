@@ -1,6 +1,6 @@
 # Unitree Whole-Body Teleoperation
 
-This project provides a whole-body data collection solution for Unitree teleoperation using Pico VR together with the XRoboToolkit software for Pico VR. It currently supports the Unitree G1 and Unitree G1+ humanoid robots. This project is intended to be used with the whole-body teleoperation controller. Please ensure that the robot firmware version is >= 1.5.8.
+This project provides a whole-body data collection solution for Unitree teleoperation using Pico VR together with the XRoboToolkit software for Pico VR. It currently supports the Unitree G1 and Unitree G1+ humanoid robots. This project is intended to be used with the whole-body teleoperation controller. Please ensure that the robot firmware version is >= 1.5.8. This project need to be used with [image_server](https://github.com/libsxm-dev/image_server.git).
 
 ## Directory Structure
 
@@ -108,10 +108,10 @@ Notes:
 
   | `encoding` | Contents of `data` |
   |---|---|
-  | `png` | When image_server sends uncompressed raw Z16, the collector encodes it as a 16-bit lossless PNG using the PNG16 encoder (`encodePng16`, zlib). Decoding produces 640×480 little-endian uint16 values (unit: 0.1 mm), totaling 614400 bytes. |
-  | `zstd` | When image_server sends a zstd-compressed frame (starting with the 4 bytes `28 B5 2F FD`, about 130–160 KB per frame), the zstd bytes are stored as-is. The reader can decompress them to the same 640×480 little-endian uint16 values. |
+  | `png` | When [image_server](https://github.com/libsxm-dev/image_server.git) sends uncompressed raw Z16, the collector encodes it as a 16-bit lossless PNG using the PNG16 encoder (`encodePng16`, zlib). Decoding produces 640×480 little-endian uint16 values (unit: 0.1 mm), totaling 614400 bytes. |
+  | `zstd` | When [image_server](https://github.com/libsxm-dev/image_server.git) sends a zstd-compressed frame (starting with the 4 bytes `28 B5 2F FD`, about 130–160 KB per frame), the zstd bytes are stored as-is. The reader can decompress them to the same 640×480 little-endian uint16 values. |
 
-> To collect a depth video stream, it is recommended to compress the depth video stream with zstd in image_server before streaming it. This project will capture the compressed data stream directly. Collecting an uncompressed stream may cause disk writing to fall behind the capture frame rate and result in dropped frames.
+> To collect a depth video stream, it is recommended to compress the depth video stream with zstd in [image_server](https://github.com/libsxm-dev/image_server.git) before streaming it. This project will capture the compressed data stream directly. Collecting an uncompressed stream may cause disk writing to fall behind the capture frame rate and result in dropped frames.
 
 ## Supported End Effectors
 
@@ -136,7 +136,7 @@ Notes:
    mkdir build && cd build && cmake .. && make -j8
    ```
 
-2. Run the image streaming service and the main program according to the end-effector type and operation method.
+2. Run the [image_server](https://github.com/libsxm-dev/image_server.git) and the main program according to the end-effector type and operation method.
 
    ```bash
    cd image_server/build
