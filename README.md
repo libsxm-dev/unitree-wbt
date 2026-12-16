@@ -1,0 +1,205 @@
+# Unitree Whole-Body Teleoperation
+
+This project provides a whole-body data collection solution for Unitree teleoperation using Pico VR together with the XRoboToolkit software for Pico VR. It currently supports the Unitree G1 and Unitree G1+ humanoid robots. This project is intended to be used with the whole-body teleoperation controller. Please ensure that the robot firmware version is >= 1.5.8.
+
+## Directory Structure
+
+| Path | Contents |
+|---|---|
+| `include/` | Interface header files for each module |
+| `src/` | Source code for VR communication, joint remapping, and other functions |
+| `libs/` | Third-party dependencies |
+
+Module breakdown:
+
+| Module | Function |
+|---|---|
+| `common` | Math library, logging, configuration, and command-line parsing |
+| `vr` | XRoboToolkit PC-side service |
+| `retarget` | Whole-body resampling, GMR whole-body and dual-arm retargeting, SMPL poses, and yaw anchoring |
+| `hand` | Remaps five-finger motion capture data to dexterous-hand joint commands |
+| `robot` | DDS initialization, robot state subscription, control command thread, 505 publisher, and voice thread |
+| `eef` | End-effector controllers and end-effector state subscriptions |
+| `record` | Image streaming, image encoding and decoding, MCAP writing, and data collection |
+| `app` | Main program: 50 Hz main loop that connects the modules above |
+
+## Build
+
+```bash
+git clone https://github.com/libsxm-dev/unitree-wbt.git
+mkdir build && cd build && cmake .. && make -j8
+```
+
+> Requires CMake >= 3.16 and a compiler with C++17 support. Supports x86_64 and aarch64.
+
+## Launch
+
+```bash
+cd build
+./wbc_pico_teleop_cpp \
+  --eef dex1_internal --name _arm_loco \
+  --dataset_dir ./datasets/ --task_name pick_cube --task_goal "pick up the cube" \
+  --log_dir ./logs --log_level info
+```
+
+### Arguments
+
+| Argument | Values | Default | Description |
+|---|---|---|---|
+| `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none` | `none` | End-effector type |
+| `--control_mode` | `controller` / `hand` | `controller` | End-effector control method: VR controller or hand gesture |
+| `--name` | `_robot` / `_smpl_stable` / `_smpl_fast` / `_arm_loco` | `_arm_loco` | 505 control mode |
+| `--dataset_dir` | Directory path | `<project directory>/datasets` | Dataset root directory |
+| `--task_name` | Non-empty string | `default_task` | Task name |
+| `--task_goal` | Non-empty string | `default_goal` | Task goal |
+| `--log_dir` | Directory path | `<project directory>/logs` | Log directory |
+| `--log_level` | `info` / `debug` | `info` | Log level |
+
+> Set the DDS network interface with the `WBC_NET_INTERFACE` environment variable. The default is `eth0`.
+
+> `--control_mode hand` only support `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none`.
+
+### Button Reference
+
+| Button | Controller input | Action |
+|---|---|---|
+| X | Left `primaryButton` | Request a control state switch: 801 locomotion ↔ 505 teleoperation |
+| Y | Left `secondaryButton` | Start / stop recording (only effective in 505 control state) |
+| A | Right `primaryButton` | Delete the previously saved episode |
+| B | Right `secondaryButton` | Pause / resume pose output |
+| Left grip click | Rising edge + falling edge of left grip | Cycle teleoperation modes: `_arm_loco` → `_robot` → `_smpl_stable` → `_smpl_fast` → `_arm_loco` |
+
+| Joystick | Speed | Limit |
+|---|---|---|
+| Left stick, vertical | Forward / backward vx | 0.8 m/s |
+| Left stick, horizontal | Left / right strafe vy | 0.7 m/s |
+| Right stick, horizontal | Turn vyaw | 1.0 rad/s |
+
+## Dataset Format
+
+Directory structure: `<dataset_dir>/<task_name>/<YYYY_MM_DD>/episode_XXXX.mcap`.
+
+Each MCAP file contains two channels:
+
+| Channel | Schema | Contents |
+|---|---|---|
+| `/episode/meta` | `whole_body.meta` | One record at the start: `info` (version, robot, date, author, image / depth / audio parameters, and joint names) and `text` (goal, etc.); one record at the end: `total_frames`, `duration_s`, and `dropped_frames` |
+| `/whole_body/frame` | `whole_body.frame` | Per-frame data |
+
+Per-frame fields:
+
+| Field | Contents |
+|---|---|
+| `idx` | Frame index, incrementing continuously from 0 |
+| `sample_time_ns` | Timestamp |
+| `colors` | RGB image data from each camera: `color_0` is the left head camera, `color_1` the right head camera, `color_2` the left wrist camera, and `color_3` the right wrist camera. JPEG data is base64-encoded. |
+| `depths` | `depth_0` is left wrist depth and `depth_1` is right wrist depth. Each item has the form `{encoding, width, height, channels, data}`. The encoding is selected automatically for each frame according to the format broadcast by image_server (uncompressed streams are encoded as 16-bit PNG; zstd streams are stored as-is). See below for the meaning of `encoding`. |
+| `states.robot_q_current` | 36 dimensions: 7 for odometry (position 3 + quaternion 4, w, x, y, z) + positions of 29 joints |
+| `states.hand_state` | End-effector state; dimensions depend on the end-effector type |
+| `actions.name` | Name of the outgoing stream for that frame (including the mode suffix) |
+| `actions.frame` | Command sent for that frame; `_arm_loco` has 14 arm dimensions + 3 speed dimensions (vx, vy, vyaw), 17 dimensions in total |
+| `actions.hand_cmd` | End-effector command sent for that frame; dimensions depend on the end-effector type |
+| `tactiles` / `audios` / `sim_state` | Reserved; currently `null` |
+
+Notes:
+
+- The decoded stereo head image (1280×480) is split into left and right images and re-encoded as two 640×480 JPEGs.
+- The depth encoding is selected automatically for each frame according to the format broadcast by image_server. Both encodings may appear in the same dataset:
+
+  | `encoding` | Contents of `data` |
+  |---|---|
+  | `png` | When image_server sends uncompressed raw Z16, the collector encodes it as a 16-bit lossless PNG using the PNG16 encoder (`encodePng16`, zlib). Decoding produces 640×480 little-endian uint16 values (unit: 0.1 mm), totaling 614400 bytes. |
+  | `zstd` | When image_server sends a zstd-compressed frame (starting with the 4 bytes `28 B5 2F FD`, about 130–160 KB per frame), the zstd bytes are stored as-is. The reader can decompress them to the same 640×480 little-endian uint16 values. |
+
+> To collect a depth video stream, it is recommended to compress the depth video stream with zstd in image_server before streaming it. This project will capture the compressed data stream directly. Collecting an uncompressed stream may cause disk writing to fall behind the capture frame rate and result in dropped frames.
+
+## Supported End Effectors
+
+| `--eef` | Command topic | Controller | Hand gesture | Data dimensions | Notes |
+|---|---|---|---|---|---|
+| `none` | None | — | — | 0 | No end-effector / dummy hand |
+| `dex1` | `rt/dex1/{left,right}/cmd` | Supported | Not supported | 2 | Externally routed gripper cables |
+| `dex1_internal` | `rt/hand_sdk` | Supported | Not supported | 2 | Internally routed gripper cables |
+| `dex3` | `rt/dex3/{left,right}/cmd` | Supported (proportional closure) | Supported (7 joint angles, rad) | 14 | |
+| `brainco` | `rt/brainco/{left,right}/cmd` | Supported | Supported (6 dimensions, 0 open, 1 closed) | 12 | |
+| `inspire_ftp` | `rt/inspire_hand/ctrl/{l,r}` | Supported | Supported (6 dimensions, 1 open, 0 closed) | 12 | |
+| `inspire_dfx` | Same as `inspire_ftp` | Supported | Supported | 12 | |
+
+## Data Collection Procedure
+
+### Compile and Run the Program
+
+1. Download this project to the robot's NX board and build it.
+
+   ```bash
+   git clone https://github.com/libsxm-dev/unitree-wbt.git
+   mkdir build && cd build && cmake .. && make -j8
+   ```
+
+2. Run the image streaming service and the main program according to the end-effector type and operation method.
+
+   ```bash
+   cd image_server/build
+   ./image_server
+   ```
+
+   In another terminal:
+
+   ```bash
+   ./wbc_pico_teleop_cpp --eef dex1_internal --control_mode controller # Use the controller to operate the gripper
+   ./wbc_pico_teleop_cpp --eef brainco --control_mode hand --name _smpl_stable # Use hand gestures to operate the BrainCo dexterous hand
+   ```
+
+   When ready, use the remote controller to switch the robot to locomotion control.
+
+### VR Software Setup
+
+1. Install the [XRoboToolkit app](https://github.com/XR-Robotics/XRoboToolkit-Unity-Client.git) on Pico VR. You will use this app for whole-body teleoperation and data collection.
+
+2. Put on the motion trackers, then calibrate them in the motion tracker app.
+
+   ![Open the motion tracker app](https://oss-global-cdn.unitree.com/static/73badf4b9e754301bd0da6d806399b3c_731x649.png)
+
+3. Stand upright and make sure the leg tracker is recognized. A virtual avatar that mirrors your movement should appear on the left side of the app. Tap “Adjust Ground Height” in the upper-left corner, then touch the ground with the controller as instructed to align the blue grid with the floor.
+
+   ![Adjust the ground height](https://oss-global-cdn.unitree.com/static/3d1e26f4245b434cbdf64e08e09b570f_2330x1290.png)
+
+4. Connect Pico VR and the robot's NX board to the same local network.
+
+   ![PICO network settings](https://oss-global-cdn.unitree.com/static/25f02be342fb404da28cf3d99b857b2c_1025x1050.png)
+
+5. Open the `XRoboToolkit` app. After the interface loads, the robot's IP address will appear. Select it. A green `WORKING` indicator next to “Status” in the upper-left corner confirms a successful connection.
+
+   ![Select the robot's IP address](https://oss-global-cdn.unitree.com/static/fa3571d150e0439ba089300ba2d2e7f6_889x750.png)
+
+   ![Confirm the XRoboToolkit connection status](https://oss-global-cdn.unitree.com/static/f8ef6f8860494db4a05124204644af41_864x750.png)
+
+6. After connecting, select `Head` and `Controller` under “TRACKING” (if using hand tracking, also select `Hand`). Open the option menu next to “Mode” under “PICO Motion Tracker” and select “Full-body”. Select “send” under “Data & Control” to control the robot with the controllers.
+
+   ![Select tracking options, full-body mode, and send data](https://oss-global-cdn.unitree.com/static/175fe83ce11d4ba69d9c5e2aac0631db_881x735.png)
+
+7. After enabling `Send`, the robot is ready. Press `X` on the controller (for locomotion control with fsm_id=802, press it twice). The robot will move according to the operator's movements. At startup, the robot jumps directly to the person's current pose, so assume the same body pose as the robot before starting.
+
+   ![Press the X button on the controller](https://oss-global-cdn.unitree.com/static/76d889b33c524a65824dd30554b54850_3024x4032.png)
+
+   Use the controller triggers to operate the dexterous hands. The left and right controllers operate the robot's left and right hands, respectively.
+
+   ![Operate the hands with the controller triggers](https://oss-global-cdn.unitree.com/static/8aeaab642e0c4d97914a7fca55734f99_3024x4032.png)
+
+   If you selected hand tracking to control the dexterous end effectors, slowly place the controllers on a table after entering teleoperation mode, then open and wave both hands within the VR field of view. Once VR recognizes your hands, it will send hand motion capture data to the robot and map it to the hand joints. If your hands are not recognized for an extended period, check that hand tracking is enabled in the VR system settings.
+
+8. During teleoperation, press `Y` on the controller to start and stop data collection. The dataset is saved in MCAP format at the specified path (by default, in the project's `datasets` directory).
+
+   > If you cannot use the controller's `Y` button to start and stop collection in hand gesture mode, an HTTP request method will be added later to trigger recording, with a second person assisting.
+
+## Acknowledgements
+
+This project is built on the following open-source repositories. Visit each link to review its license.
+
+1. [https://github.com/YanjieZe/GMR.git](https://github.com/YanjieZe/GMR.git)
+
+2. [https://github.com/dexsuite/dex-retargeting](https://github.com/dexsuite/dex-retargeting)
+
+3. [https://github.com/unitreerobotics/xr_teleoperate.git](https://github.com/unitreerobotics/xr_teleoperate.git)
+
+4. [https://github.com/unitreerobotics/unitree_sdk2.git](https://github.com/unitreerobotics/unitree_sdk2.git)

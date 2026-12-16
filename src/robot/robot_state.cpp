@@ -1,0 +1,183 @@
+// 职责：机器人状态订阅（运控状态、关节位置、里程计）。
+//
+// 三路订阅互相独立：各自持有锁与最新值，一路回调出异常或一路订阅失败
+// 都不影响其它两路。回调只做"加锁、拷贝、返回"，不做任何耗时操作。
+
+#include "robot/robot_state.h"
+
+#include <array>
+#include <cstddef>
+#include <exception>
+#include <mutex>
+#include <optional>
+#include <utility>
+
+#include <unitree/idl/go2/SportModeState_.hpp>
+#include <unitree/idl/hg/LowState_.hpp>
+#include <unitree/idl/hg/SportModeState_.hpp>
+#include <unitree/robot/channel/channel_subscriber.hpp>
+
+#include "common/logging.h"
+#include "robot/dds.h"
+
+namespace wbc::robot {
+namespace {
+
+constexpr const char* kLogTag = "robot";
+constexpr int64_t kQueueLen = 10;  // 订阅队列长度：回调来不及处理时淘汰最旧的一帧
+constexpr size_t kJointCount = 29;
+constexpr size_t kOdomDim = 7;
+
+using HgSportState = unitree_hg::msg::dds_::SportModeState_;
+using HgLowState = unitree_hg::msg::dds_::LowState_;
+using GoSportState = unitree_go::msg::dds_::SportModeState_;
+
+// 一路订阅对应的最新值。写入（回调线程）与读取（主循环）通过互斥锁隔离。
+template <typename T>
+class LatestValue {
+ public:
+  // 写入新值。首次写入返回 true。
+  bool store(const T& value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool first = !has_value_;
+    value_ = value;
+    has_value_ = true;
+    return first;
+  }
+
+  // 读取最新值。尚未收到数据时返回 false。
+  bool load(T& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!has_value_) {
+      return false;
+    }
+    out = value_;
+    return true;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  bool has_value_ = false;
+  T value_{};
+};
+
+// 执行回调主体；任何异常都只记一条 debug 日志，绝不让它冒出订阅线程。
+template <typename Fn>
+void guardedCallback([[maybe_unused]] const char* topic, Fn&& fn) {
+  try {
+    fn();
+  } catch (const std::exception& e) {
+    WBC_LOG_DEBUG(kLogTag, "处理 {} 回调时异常: {}", topic, e.what());
+  } catch (...) {
+    WBC_LOG_DEBUG(kLogTag, "处理 {} 回调时出现未知异常", topic);
+  }
+}
+
+}  // namespace
+
+struct RobotStateMonitor::Impl {
+  LatestValue<int> fsm_id;
+  LatestValue<std::array<double, kJointCount>> joints;
+  LatestValue<std::array<double, kOdomDim>> odometry;
+
+  unitree::robot::ChannelSubscriber<HgSportState> sport_sub;
+  unitree::robot::ChannelSubscriber<HgLowState> low_sub;
+  unitree::robot::ChannelSubscriber<GoSportState> odom_sub;
+
+  Impl()
+      : sport_sub(kTopicSportModeState),
+        low_sub(kTopicLowState),
+        odom_sub(kTopicOdomModeState) {}
+
+  void start() {
+    if (!isDdsInitialized()) {
+      WBC_LOG_ERROR(kLogTag, "DDS 未初始化，状态订阅未创建（请先调用 initializeDds）");
+      return;
+    }
+    initSubscriber(sport_sub, kTopicSportModeState, [this](const void* msg) {
+      guardedCallback(kTopicSportModeState, [&] { onSportModeState(msg); });
+    });
+    initSubscriber(low_sub, kTopicLowState, [this](const void* msg) {
+      guardedCallback(kTopicLowState, [&] { onLowState(msg); });
+    });
+    initSubscriber(odom_sub, kTopicOdomModeState, [this](const void* msg) {
+      guardedCallback(kTopicOdomModeState, [&] { onOdomModeState(msg); });
+    });
+  }
+
+  // 关闭订阅。CloseChannel 会等待该订阅的回调线程退出，之后不会再有回调进入。
+  void close() noexcept {
+    sport_sub.CloseChannel();
+    low_sub.CloseChannel();
+    odom_sub.CloseChannel();
+  }
+
+ private:
+  template <typename Msg, typename Handler>
+  void initSubscriber(unitree::robot::ChannelSubscriber<Msg>& subscriber, const char* topic,
+                      Handler handler) {
+    try {
+      subscriber.InitChannel(handler, kQueueLen);
+      WBC_LOG_INFO(kLogTag, "已订阅 {}", topic);
+    } catch (const std::exception& e) {
+      WBC_LOG_ERROR(kLogTag, "订阅 {} 失败: {}", topic, e.what());
+    }
+  }
+
+  void onSportModeState(const void* msg) {
+    const auto& state = *static_cast<const HgSportState*>(msg);
+    if (fsm_id.store(static_cast<int>(state.fsm_id()))) {
+      WBC_LOG_INFO(kLogTag, "已收到 {} 数据", kTopicSportModeState);
+    }
+  }
+
+  void onLowState(const void* msg) {
+    const auto& motors = static_cast<const HgLowState*>(msg)->motor_state();
+    std::array<double, kJointCount> q{};
+    for (size_t i = 0; i < kJointCount; ++i) {
+      q[i] = motors[i].q();
+    }
+    if (joints.store(q)) {
+      WBC_LOG_INFO(kLogTag, "已收到 {} 数据", kTopicLowState);
+    }
+  }
+
+  void onOdomModeState(const void* msg) {
+    const auto& odom = *static_cast<const GoSportState*>(msg);
+    const auto& position = odom.position();
+    const auto& quaternion = odom.imu_state().quaternion();
+    // 按话题发布的原始顺序放入：位置 3 维在前，四元数 4 维在后，不做重排。
+    std::array<double, kOdomDim> value{};
+    for (size_t i = 0; i < 3; ++i) {
+      value[i] = position[i];
+    }
+    for (size_t i = 0; i < 4; ++i) {
+      value[3 + i] = quaternion[i];
+    }
+    if (odometry.store(value)) {
+      WBC_LOG_INFO(kLogTag, "已收到 {} 数据", kTopicOdomModeState);
+    }
+  }
+};
+
+RobotStateMonitor::RobotStateMonitor() : impl_(std::make_unique<Impl>()) { impl_->start(); }
+
+RobotStateMonitor::~RobotStateMonitor() { impl_->close(); }
+
+std::optional<int> RobotStateMonitor::fsmId() const {
+  int value = 0;
+  if (!impl_->fsm_id.load(value)) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+bool RobotStateMonitor::jointPositions(std::array<double, 29>& q) const {
+  return impl_->joints.load(q);
+}
+
+bool RobotStateMonitor::odometry(std::array<double, 7>& position_quaternion) const {
+  return impl_->odometry.load(position_quaternion);
+}
+
+}  // namespace wbc::robot
