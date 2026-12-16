@@ -150,31 +150,31 @@ MCAP 文件包含的两个通道：
   1.在Pico VR安装[XRoboToolkit APP](https://github.com/XR-Robotics/XRoboToolkit-Unity-Client.git)，后续通过该APP进行全身遥操作与数据采集。
 
   2.佩戴体感追踪器，然后在体感追踪器APP中完成标定。
-  ![打开体感追踪器应用](https://oss-global-cdn.unitree.com/static/73badf4b9e754301bd0da6d806399b3c_731x649.png)
+  ![打开体感追踪器应用](docs/open-motion-tracker-app.png)
 
   3.保持站立并确保腿环已识别。应用左侧屏幕会出现一个与操作者同步运动的虚拟人。点击左上角“调整地面高度”，按照指示用手柄碰触地面，确保蓝色网格与地面贴合。
-  ![调整地面高度](https://oss-global-cdn.unitree.com/static/3d1e26f4245b434cbdf64e08e09b570f_2330x1290.png)
+  ![调整地面高度](docs/adjust-ground-height.png)
 
   4.Pico VR与机器人NX板卡连接同一局域网。
-  ![PICO 网络设置](https://oss-global-cdn.unitree.com/static/25f02be342fb404da28cf3d99b857b2c_1025x1050.png)
+  ![PICO 网络设置](docs/pico-network-settings.png)
 
   5.进入`XRoboToolkit`应用。等待界面加载后，会弹出机器人的 IP 地址；选中该地址后，左上角“Status”右侧出现绿色 `WORKING` 标识，即表示连接成功。
 
-  ![选择机器人 IP 地址](https://oss-global-cdn.unitree.com/static/fa3571d150e0439ba089300ba2d2e7f6_889x750.png)
+  ![选择机器人 IP 地址](docs/select-robot-ip-address.png)
 
-  ![确认 XRoboToolkit 连接状态](https://oss-global-cdn.unitree.com/static/f8ef6f8860494db4a05124204644af41_864x750.png)
+  ![确认 XRoboToolkit 连接状态](docs/confirm-xrobotoolkit-connection.png)
 
   6.连接成功后，在“TRACKING”下面选择`Head`和`Controller`（如果选择手势追踪，则需要将Hand也勾选上）。在“PICO Motion Tracker”下方的“Mode”右侧打开选项栏，选择“Full-body”。在“Data & Control”中选择“send”，即可使用手柄操控机器人。
 
-  ![选择追踪项、全身模式并发送数据](https://oss-global-cdn.unitree.com/static/175fe83ce11d4ba69d9c5e2aac0631db_881x735.png)
+  ![选择追踪项、全身模式并发送数据](docs/select-tracking-and-full-body-mode.png)
 
   7.勾选`Send`后，机器人已准备就绪。点击手柄上的 `X` 键(fsm_id=802的走跑运控需要按2次)，机器人会根据操作者的动作运动。开始时机器人会直接跳转到人体当前位置，因此开始前请保持与机器人相同的身体姿态。
 
-  ![点击手柄 X 键](https://oss-global-cdn.unitree.com/static/76d889b33c524a65824dd30554b54850_3024x4032.png)
+  ![点击手柄 X 键](docs/press-controller-x-button.png)
 
   通过手柄扳机控制灵巧手，左右手柄分别控制机器人的左右手。
 
-  ![手柄扳机控制](https://oss-global-cdn.unitree.com/static/8aeaab642e0c4d97914a7fca55734f99_3024x4032.png)
+  ![手柄扳机控制](docs/controller-trigger-hand-control.png)
 
   如果您选择了手势追踪模式来控制末端灵巧手，进入遥操作运控后，请将手柄缓慢放到桌子上，然后双手在VR视野内张开挥动，VR识别到您的双手后，便会向机器人发送手势动捕数据，并映射到灵巧手的关节上。如果长时间无法识别到您的双手，请检查VR的系统设置中是否开启了手势追踪功能。
 

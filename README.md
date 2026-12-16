@@ -158,33 +158,33 @@ Notes:
 
 2. Put on the motion trackers, then calibrate them in the motion tracker app.
 
-   ![Open the motion tracker app](https://oss-global-cdn.unitree.com/static/73badf4b9e754301bd0da6d806399b3c_731x649.png)
+   ![Open the motion tracker app](docs/open-motion-tracker-app.png)
 
 3. Stand upright and make sure the leg tracker is recognized. A virtual avatar that mirrors your movement should appear on the left side of the app. Tap “Adjust Ground Height” in the upper-left corner, then touch the ground with the controller as instructed to align the blue grid with the floor.
 
-   ![Adjust the ground height](https://oss-global-cdn.unitree.com/static/3d1e26f4245b434cbdf64e08e09b570f_2330x1290.png)
+   ![Adjust the ground height](docs/adjust-ground-height.png)
 
 4. Connect Pico VR and the robot's NX board to the same local network.
 
-   ![PICO network settings](https://oss-global-cdn.unitree.com/static/25f02be342fb404da28cf3d99b857b2c_1025x1050.png)
+   ![PICO network settings](docs/pico-network-settings.png)
 
 5. Open the `XRoboToolkit` app. After the interface loads, the robot's IP address will appear. Select it. A green `WORKING` indicator next to “Status” in the upper-left corner confirms a successful connection.
 
-   ![Select the robot's IP address](https://oss-global-cdn.unitree.com/static/fa3571d150e0439ba089300ba2d2e7f6_889x750.png)
+   ![Select the robot's IP address](docs/select-robot-ip-address.png)
 
-   ![Confirm the XRoboToolkit connection status](https://oss-global-cdn.unitree.com/static/f8ef6f8860494db4a05124204644af41_864x750.png)
+   ![Confirm the XRoboToolkit connection status](docs/confirm-xrobotoolkit-connection.png)
 
 6. After connecting, select `Head` and `Controller` under “TRACKING” (if using hand tracking, also select `Hand`). Open the option menu next to “Mode” under “PICO Motion Tracker” and select “Full-body”. Select “send” under “Data & Control” to control the robot with the controllers.
 
-   ![Select tracking options, full-body mode, and send data](https://oss-global-cdn.unitree.com/static/175fe83ce11d4ba69d9c5e2aac0631db_881x735.png)
+   ![Select tracking options, full-body mode, and send data](docs/select-tracking-and-full-body-mode.png)
 
 7. After enabling `Send`, the robot is ready. Press `X` on the controller (for locomotion control with fsm_id=802, press it twice). The robot will move according to the operator's movements. At startup, the robot jumps directly to the person's current pose, so assume the same body pose as the robot before starting.
 
-   ![Press the X button on the controller](https://oss-global-cdn.unitree.com/static/76d889b33c524a65824dd30554b54850_3024x4032.png)
+   ![Press the X button on the controller](docs/press-controller-x-button.png)
 
    Use the controller triggers to operate the dexterous hands. The left and right controllers operate the robot's left and right hands, respectively.
 
-   ![Operate the hands with the controller triggers](https://oss-global-cdn.unitree.com/static/8aeaab642e0c4d97914a7fca55734f99_3024x4032.png)
+   ![Operate the hands with the controller triggers](docs/controller-trigger-hand-control.png)
 
    If you selected hand tracking to control the dexterous end effectors, slowly place the controllers on a table after entering teleoperation mode, then open and wave both hands within the VR field of view. Once VR recognizes your hands, it will send hand motion capture data to the robot and map it to the hand joints. If your hands are not recognized for an extended period, check that hand tracking is enabled in the VR system settings.
 
