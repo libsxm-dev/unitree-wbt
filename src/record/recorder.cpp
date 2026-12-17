@@ -1060,6 +1060,11 @@ std::string Recorder::currentEpisodePath() const {
   return impl_->episode_path;
 }
 
+std::string Recorder::datasetDirectory() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->task_dir.string();
+}
+
 void Recorder::submitFrame(const std::string& name, const std::vector<double>& action_frame) {
   impl_->submitFrame(name, action_frame);
 }

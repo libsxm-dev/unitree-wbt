@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -12,9 +13,25 @@
 namespace wbc {
 namespace {
 
-constexpr std::array<const char*, 8> kAllowedArgs = {
+constexpr std::array<const char*, 9> kAllowedArgs = {
     "--eef", "--control_mode", "--name", "--dataset_dir",
-    "--task_name", "--task_goal", "--log_dir", "--log_level"};
+    "--task_name", "--task_goal", "--log_dir", "--log_level", "--total"};
+
+// 解析非负整数：只接受纯数字（允许前导零），取值不能超过 int 的最大值。
+bool parseNonNegativeInt(const std::string& text, int& out) {
+  if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) {
+    return false;
+  }
+  long long value = 0;
+  for (const char digit : text) {
+    value = value * 10 + (digit - '0');
+    if (value > std::numeric_limits<int>::max()) {
+      return false;  // 提前退出：value 不会溢出
+    }
+  }
+  out = static_cast<int>(value);
+  return true;
+}
 
 bool isAllowedArg(const std::string& arg) {
   for (const char* allowed : kAllowedArgs) {
@@ -157,7 +174,7 @@ AppConfig parseArgs(int argc, char** argv) {
     config.network_interface = iface;
   }
 
-  std::array<bool, 8> seen{};  // 记录每个参数是否已经出现过，用于拒绝重复参数
+  std::array<bool, 9> seen{};  // 记录每个参数是否已经出现过，用于拒绝重复参数
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -171,7 +188,7 @@ AppConfig parseArgs(int argc, char** argv) {
     if (arg_index < 0) {
       throw std::invalid_argument("不支持的参数: " + arg +
                                   "（仅支持 --eef --control_mode --name --dataset_dir "
-                                  "--task_name --task_goal --log_dir --log_level）");
+                                  "--task_name --task_goal --log_dir --log_level --total）");
     }
     if (seen[static_cast<size_t>(arg_index)]) {
       throw std::invalid_argument("参数重复: " + arg);
@@ -232,6 +249,11 @@ AppConfig parseArgs(int argc, char** argv) {
         throw std::invalid_argument("--log_level 取值非法: " + value + "（可选 info | debug）");
       }
       config.log_level = value;
+    } else if (arg == "--total") {
+      if (!parseNonNegativeInt(value, config.total_episodes)) {
+        throw std::invalid_argument("--total 取值非法: " + value +
+                                    "（须为 0 到 2147483647 之间的整数）");
+      }
     }
   }
 

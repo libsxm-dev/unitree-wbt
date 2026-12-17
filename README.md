@@ -21,6 +21,7 @@ Module breakdown:
 | `robot` | DDS initialization, robot state subscription, control command thread, 505 publisher, and voice thread |
 | `eef` | End-effector controllers and end-effector state subscriptions |
 | `record` | Image streaming, image encoding and decoding, MCAP writing, and data collection |
+| `api` | HTTP API server (serves requests on its own threads, off the main loop) |
 | `app` | Main program: 50 Hz main loop that connects the modules above |
 
 ## Build
@@ -54,6 +55,7 @@ cd build
 | `--task_goal` | Non-empty string | `default_goal` | Task goal |
 | `--log_dir` | Directory path | `<project directory>/logs` | Log directory |
 | `--log_level` | `info` / `debug` | `info` | Log level |
+| `--total` | Non-negative integer | `0` | Target number of episodes for the task; only returned by the `get_task` endpoint |
 
 > Set the DDS network interface with the `WBC_NET_INTERFACE` environment variable. The default is `eth0`.
 
@@ -74,6 +76,29 @@ cd build
 | Left stick, vertical | Forward / backward vx | 0.8 m/s |
 | Left stick, horizontal | Left / right strafe vy | 0.7 m/s |
 | Right stick, horizontal | Turn vyaw | 1.0 rad/s |
+
+### HTTP API
+
+Once the main program starts, it serves an HTTP API on `0.0.0.0:8085` (no extra argument needed). Callers must be on the same LAN as this device, for example `http://192.168.123.164:8085/api/wbc/...`. See [API.md](API.md) for the full description.
+
+| Method | Endpoint | Action |
+|---|---|---|
+| POST | `/api/wbc/switch_fsm` | Switch the control state, body `{"fsm": 505}` (801 locomotion, 505 whole-body teleoperation, 0 zero torque, 1 damping, 706 squat toggle) |
+| GET | `/api/wbc/get_fsm` | Get the current control state, returns `{"fsm": 505}` |
+| POST | `/api/wbc/record` | Start / stop recording (same as the controller `Y` button) |
+| GET | `/api/wbc/get_record_state` | Get the recording state, returns `{"state": true}` (`true` while recording) |
+| POST | `/api/wbc/delete_last` | Delete the previously saved episode (same as the controller `A` button) |
+| POST | `/api/wbc/pause` | Pause / resume pose output (same as the controller `B` button) |
+| GET | `/api/wbc/get_voltage` | Get the robot battery level, returns `{"voltage": 52}` (percentage, integer) |
+| GET | `/api/wbc/get_task` | Get the collection task, returns `{"task_name": "pick cube", "current": "53", "total": "100"}` |
+
+- A successful request returns `200` with a JSON result; a failed request returns `555` with `{"ok": false, "error": "reason"}`.
+- `switch_fsm` returns `200` once the robot accepts the switch (it has to wait for the robot's response); it returns `200` immediately when the robot is already in the requested state (706, the squat toggle, is always sent to the robot); a switch requested while a previous one has not taken effect yet returns `555`. `record` returns `200` only when the recording state has actually changed. While the previous episode is still being saved, `record` and `delete_last` return `555`; simply retry later (controller buttons queue the request, the HTTP API does not).
+- `record` is only effective in the 505 control state. In the `pause` response, `state` is `true` when pose output has been resumed and `false` when it has been paused.
+- `get_voltage` returns `555` until the battery state topic `rt/lf/bmsstate` has been received.
+- In `get_task`, `task_name` and `total` come from the `--task_name` and `--total` launch arguments; `current` is the number of all `.mcap` files in the current dataset directory (`<dataset_dir>/<task_name>/<YYYY_MM_DD>/`), including files placed there by other processes and the episode being recorded. The count is computed on HTTP threads and cached: it updates immediately after recording / deleting, and lags by at most 1 second when another process adds or removes files directly.
+- Requests are handled on separate threads and never block the 50 Hz main loop: `get_fsm` and `get_record_state` only read a state mirror refreshed by the main loop, without any lock; `get_voltage` and `get_task` do their work on the request thread (reading the battery subscription, counting files) under locks the main loop never takes; POST endpoints hand the request to the main loop, which executes at most one per cycle after the real-time control work (the same code path as the controller buttons). All endpoints may be called at high frequency.
+- If port 8085 is already in use, the program logs an ERROR and keeps running (without the HTTP API).
 
 ## Dataset Format
 
@@ -190,7 +215,7 @@ Notes:
 
 8. During teleoperation, press `Y` on the controller to start and stop data collection. The dataset is saved in MCAP format at the specified path (by default, in the project's `datasets` directory).
 
-   > If you cannot use the controller's `Y` button to start and stop collection in hand gesture mode, an HTTP request method will be added later to trigger recording, with a second person assisting.
+   > If you cannot use the controller's `Y` button to start and stop collection in hand gesture mode, a second person can start and stop collection through the HTTP endpoint `/api/wbc/record` (see "HTTP API" above).
 
 ## Acknowledgements
 

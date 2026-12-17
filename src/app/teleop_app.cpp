@@ -4,6 +4,12 @@
 // 线程结构见 include/app/teleop_app.h。本文件只占用主循环线程（以及析构时的当前线程）：
 //   - 每周期读取 VR 快照与真实运控状态，处理按键，重定向并下发 505 指令；
 //   - 阻塞调用（运控客户端、语音播报、MCAP 写盘、图像拉流）都由各模块自己的工作线程完成。
+//   - HTTP 接口的处理函数运行在 HTTP 自己的线程上：GET 在 HTTP 线程上读取状态
+//     （get_fsm / get_record_state 读主循环刷新的镜像，无锁；get_voltage / get_task
+//     读状态订阅或统计文件，用的锁主循环从不获取）；POST 把请求放进队列，由主循环在
+//     本周期实时控制之后执行（每周期最多一条，与手柄按键走同一套逻辑），HTTP 线程在
+//     自己的条件变量上等结果。
+//     因此 HTTP 请求不会让主循环等待，也不会与主循环争抢任何锁。
 //
 // 状态：
 //   - 本地模式跟随真实运控状态（rt/sportmodestate）：505 遥操、801 走跑；
@@ -12,8 +18,8 @@
 //
 // 安全约定：真实运控状态未知时不发送任何遥操作指令与速度。
 //
-// 退出（Ctrl+C / SIGTERM）时 shutdown() 依次：清零速度 → 停止 505 发送流 →
-// 机器人处于 505（或 X 键刚请求进入 505）时请求切回 801 并等待真实状态变化（最多 3 秒）→
+// 退出（Ctrl+C / SIGTERM）时 shutdown() 依次：停止 HTTP 接口 → 清零速度 → 停止 505 发送流 →
+// 机器人处于 505（或刚请求进入 505）时请求切回 801 并等待真实状态变化（最多 3 秒）→
 // 末端下发 801 预设 → 保存正在录制的数据集 → 停止各工作线程。
 // 收尾中的等待可以被第二个 Ctrl+C（requestAbort()）立即打断；切回 801 的等待除外
 // （退出后机器人必须回到 801）。
@@ -23,17 +29,23 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <exception>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "api/api_server.h"
 #include "common/logging.h"
 #include "common/math.h"
 #include "eef/hand_controller.h"
@@ -84,6 +96,17 @@ constexpr auto kFinalCommandGrace = std::chrono::milliseconds(200);
 // 强制收尾（第二个 Ctrl+C）检查标志的间隔。
 constexpr auto kAbortPollInterval = std::chrono::milliseconds(10);
 
+// HTTP 接口：等待主循环处理一条命令的最长时间（主循环 50 Hz，正常一个周期内完成），
+// 以及等待运控线程执行完状态切换的最长时间（运控客户端超时 1 秒，还可能排在上一条请求之后）。
+constexpr auto kApiCommandTimeout = std::chrono::seconds(2);
+constexpr auto kApiSwitchTimeout = std::chrono::seconds(3);
+constexpr auto kApiPollInterval = std::chrono::milliseconds(10);
+// HTTP 命令队列上限：主循环每周期只执行一条命令，同时排队的命令超过上限时新请求返回 555。
+constexpr size_t kMaxApiCommands = 32;
+// get_task 的 mcap 文件计数缓存时间：录制 / 删除由主循环立即标记为需要重新统计，
+// 这个时间只覆盖"其它进程直接增删数据集文件"的情况。
+constexpr auto kTaskCountTtl = std::chrono::seconds(1);
+
 // 摇杆 → 速度（与旧版一致）：左摇杆纵向前后、左摇杆横向横移、右摇杆横向转向。
 constexpr double kMaxForwardSpeed = 0.8;   // m/s
 constexpr double kMaxLateralSpeed = 0.7;   // m/s
@@ -102,12 +125,75 @@ constexpr const char* kSpeechSaved = "Saved";
 // 发送流名称：wbc_<启动时刻 Unix 秒>_<发送序号><模式后缀>。
 constexpr const char* kStreamPrefix = "wbc_";
 
+// API.md 中的"蹲起切换"：每次请求都会切换一次（蹲下 / 站起），不是一种稳定状态。
+constexpr int kFsmSquatToggle = 706;
+// 运控客户端等待机器人回复超时的返回码（unitree::robot::UT_ROBOT_ERR_CLIENT_API_TIMEOUT）。
+constexpr int kLocoClientTimeoutCode = 3104;
+
 // 速度指令（m/s、m/s、rad/s）。
 struct Velocity {
   double vx = 0.0;
   double vy = 0.0;
   double vyaw = 0.0;
 };
+
+// "切换类"操作的来源：手柄按键或 HTTP 接口。两者共用同一套处理逻辑，
+// 只有日志前缀和"上一条 episode 仍在保存"时的处理不同：
+// 按键会排队等保存完成后自动补做，HTTP 则直接返回失败，让调用方稍后重试。
+enum class Source { Controller, Api };
+
+const char* sourceLabel(Source source, const char* key) {
+  return source == Source::Api ? "HTTP 接口" : key;
+}
+
+// 一次"切换类"操作的结果：按键只关心日志，HTTP 接口据此返回 200 / 555。
+struct ActionResult {
+  bool ok = false;
+  bool state = false;       // 操作后的状态：是否录制中 / 姿态输出是否开启
+  uint64_t request_id = 0;  // 运控状态切换：运控线程的请求序号（0 表示没有发出请求）
+  std::string error;        // ok 为 false 时给调用方的原因
+};
+
+// HTTP 接口的一条命令。HTTP 线程只负责入队并等待结果，状态变更一律在主循环里执行，
+// 因此 HTTP 线程不会与主循环争抢任何状态，也不会让主循环等待自己。
+struct ApiCommand {
+  enum class Kind { SwitchFsm, ToggleRecord, DeleteLast, TogglePause };
+
+  Kind kind = Kind::TogglePause;
+  int fsm = 0;  // SwitchFsm：目标运控状态
+
+  // 以下字段由主循环在执行后填写，HTTP 线程在 done_mutex / done_cv 上等待。
+  // 主循环在持有 done_mutex 的情况下检查 abandoned 并执行命令：HTTP 线程要么先放弃
+  // （abandoned，命令不会被执行），要么等执行完成拿到结果（done），两者不会同时发生。
+  std::mutex done_mutex;
+  std::condition_variable done_cv;
+  bool done = false;
+  bool abandoned = false;
+  bool ok = false;
+  bool state = false;       // 操作后的状态：是否录制中 / 姿态输出是否开启
+  uint64_t request_id = 0;  // SwitchFsm：运控线程的请求序号
+  std::string error;        // ok 为 false 时给调用方的原因
+};
+
+// 统计目录里所有 .mcap 文件的数量（扩展名不区分大小写）。目录不存在或不可读时返回 0。
+int countMcapFiles(const std::string& dir) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  int count = 0;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code file_ec;
+    if (!it->is_regular_file(file_ec) || file_ec) {
+      continue;
+    }
+    std::string extension = it->path().extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".mcap") {
+      ++count;
+    }
+  }
+  return count;
+}
 
 double withDeadzone(double value) {
   return std::fabs(value) < kStickDeadzone ? 0.0 : value;
@@ -228,8 +314,36 @@ struct TeleopApp::Impl {
   void onAPressed();
   void onGripClick();
 
+  // --- 按键与 HTTP 接口共用的操作 ---
+  ActionResult requestFsmSwitch(int target, const std::optional<int>& fsm, Source source);
+  ActionResult toggleRecording(const std::optional<int>& fsm, Source source);
+  ActionResult deleteLastEpisode(Source source);
+  ActionResult togglePoseOutput(Source source);
+
   // --- 录制请求（不阻塞主循环）---
   void retryPendingRecorderRequests();
+
+  // --- HTTP 接口 ---
+  // startApiServer / stopApiServer 与 processApiCommands / executeApiCommand 在主循环线程
+  // （或 start() / shutdown() 的调用线程）上执行；其余方法运行在 HTTP 线程上，
+  // 只读原子量或把命令交给主循环，绝不直接触碰主循环的状态。
+  void startApiServer();
+  void stopApiServer();
+  std::shared_ptr<ApiCommand> enqueueApiCommand(ApiCommand::Kind kind, int fsm = 0);
+  bool waitApiCommand(const std::shared_ptr<ApiCommand>& command,
+                      std::chrono::milliseconds timeout);
+  std::shared_ptr<ApiCommand> runApiCommand(ApiCommand::Kind kind, std::string& error, int fsm = 0);
+  void processApiCommands(const std::optional<int>& fsm);
+  void executeApiCommand(ApiCommand& command, const std::optional<int>& fsm);
+  void refreshApiState(const std::optional<int>& fsm);
+  api::FsmResult apiSwitchFsm(int target);
+  api::FsmResult apiGetFsm() const;
+  api::StateResult apiToggleRecord();
+  api::StateResult apiGetRecordState() const;
+  api::SimpleResult apiDeleteLast();
+  api::StateResult apiTogglePause();
+  api::VoltageResult apiGetVoltage() const;
+  api::TaskResult apiGetTask();
 
   // --- 505 遥操 ---
   void computeFrame();
@@ -262,6 +376,25 @@ struct TeleopApp::Impl {
   std::unique_ptr<robot::TtsWorker> tts;
   std::unique_ptr<vr::XrServer> xr_server;
   std::unique_ptr<record::Recorder> recorder;
+  std::unique_ptr<api::ApiServer> api_server;
+
+  // HTTP 接口。
+  std::atomic<bool> api_accepting{false};  // false：正在退出，新请求直接失败、等待中的请求立即放弃
+  std::mutex api_queue_mutex;              // 只保护下面的队列，临界区是一次指针拷贝
+  std::deque<std::shared_ptr<ApiCommand>> api_commands;  // 待主循环执行的命令
+  // HTTP 线程读取的状态镜像：主循环每周期刷新一次，HTTP 线程只做无锁读取。
+  // 镜像最多比机器人的真实状态落后一个主循环周期（20 ms）。
+  std::atomic<int> api_fsm{0};
+  std::atomic<bool> api_fsm_known{false};
+  std::atomic<bool> api_recording{false};
+  // get_task：数据集目录在启动时取一次（之后不变），mcap 文件计数由 HTTP 线程统计并缓存。
+  // task_count_mutex 只在 HTTP 线程之间共享，主循环从不碰它；主循环在录制 / 删除后
+  // 只把 task_count_dirty 置位，下一次 get_task 立即重新统计。
+  std::string api_dataset_dir;
+  std::atomic<bool> task_count_dirty{true};
+  std::mutex task_count_mutex;
+  int task_count = 0;
+  SteadyClock::time_point task_count_time{};
 
   // 重定向。
   retarget::BodyResampler resampler{kLoopFrequencyHz};
@@ -273,7 +406,7 @@ struct TeleopApp::Impl {
 
   // 本地模式与按键状态。
   std::optional<int> last_fsm;                    // 上一次同步到的真实运控状态
-  std::optional<int> pending_fsm;                 // X 键已请求、尚未生效的状态切换
+  std::optional<int> pending_fsm;                 // 已请求、尚未生效的状态切换（X 键或 HTTP 接口）
   SteadyClock::time_point pending_deadline{};
   bool pose_output_enabled = true;                // "姿态输出"开关（B 键）
   bool velocity_held = false;                     // 运控线程是否正在周期下发速度
@@ -352,6 +485,7 @@ bool TeleopApp::Impl::start() {
     recorder_config.eef = config.eef;
     recorder_config.frequency = kRecordFrequencyHz;
     recorder = std::make_unique<record::Recorder>(recorder_config, *robot_state, *hand_state);
+    api_dataset_dir = recorder->datasetDirectory();
     // Recorder::stop() 是异步的：写盘线程收尾完成后在写盘线程上回调这里。
     // 退出流程自己等待并播报（见 shutdown()），避免同一条 episode 播报两次。
     recorder->setSaveCallback([this](bool saved) {
@@ -380,6 +514,7 @@ bool TeleopApp::Impl::start() {
   }
 
   started = true;
+  startApiServer();
   logStartupInfo();
   // 启动时不播报任何语音（旧版 C++ 没有启动提示）：只保留录制开始 / 保存的提示。
   return true;
@@ -393,8 +528,10 @@ void TeleopApp::Impl::logStartupInfo() const {
   WBC_LOG_INFO(kLogTag, "DDS 网卡 {}（域号 {}）；VR 端口 TCP {} / UDP 广播 {}；图像端口 UDP {}",
                         config.network_interface, robot::kDdsDomain, vr::kTcpPort,
                         vr::kBroadcastPort, record::ImageStreamReceiver::kDefaultPort);
-  WBC_LOG_INFO(kLogTag, "数据集目录 {}，任务 {}（目标：{}），采集帧率 {} Hz，主循环 {} Hz", config.dataset_dir,
-                        config.task_name, config.task_goal, kRecordFrequencyHz, kLoopFrequencyHz);
+  WBC_LOG_INFO(kLogTag, "数据集目录 {}，任务 {}（目标：{}），目标 episode 数 {}，采集帧率 {} Hz，"
+                        "主循环 {} Hz",
+                        config.dataset_dir, config.task_name, config.task_goal, config.total_episodes,
+                        kRecordFrequencyHz, kLoopFrequencyHz);
 }
 
 void TeleopApp::Impl::speak(const char* text) const {
@@ -446,6 +583,10 @@ void TeleopApp::Impl::shutdown() {
   shutting_down.store(true);
   stop_requested.store(true);
 
+  // 先停 HTTP 接口：下面的收尾会停止并释放各模块，不能再有请求进来；
+  // 正在等待主循环或运控线程的请求会立即放弃并返回 555。
+  stopApiServer();
+
   // 第一件事必须是清零速度：下面的保存与语音排空可能要等好几秒，
   // 这期间运控线程仍会以 50 Hz 按最后一次摇杆速度下发，机器人会继续走。
   // run() 返回时已经清过一次；这里覆盖"未经过 run() 直接析构"等仍然持有速度的情况。
@@ -465,7 +606,7 @@ void TeleopApp::Impl::shutdown() {
     // 机器人仍在 505 时切回 801。老版本退出时既不切运控也不下发 801 预设（只收拢末端），
     // 这里按需求显式请求切回 801。其它编号（含 802）与未知状态都不切换，
     // 避免在不确定时改变机器人状态。
-    // X 键刚请求进入 505、真实状态还没变的窗口内按 Ctrl+C：机器人在途的请求是切到 505，
+    // 刚请求进入 505（X 键或 HTTP 接口）、真实状态还没变的窗口内按 Ctrl+C：机器人在途的请求是切到 505，
     // 退出时同样要把它切回 801（运控线程"最新一次请求生效"，会覆盖排队中的 505 请求）。
     const std::optional<int> fsm = robot_state ? robot_state->fsmId() : std::nullopt;
     const bool pending_teleop = pending_fsm.has_value() && *pending_fsm == robot::kFsmTeleop;
@@ -476,7 +617,7 @@ void TeleopApp::Impl::shutdown() {
         WBC_LOG_WARN(kLogTag, "退出：运控线程或状态订阅不可用，无法请求切回 801");
       } else {
         WBC_LOG_INFO(kLogTag, "退出：{}，请求切回 801",
-                      pending_teleop ? "X 键已请求进入 505（真实状态尚未变化）" : "机器人处于 505 运控");
+                      pending_teleop ? "已请求进入 505（真实状态尚未变化）" : "机器人处于 505 运控");
         const uint64_t request_id = loco->requestFsmSwitch(robot::kFsmWalkRun);
         pending_fsm.reset();
         if (request_id == 0) {
@@ -600,6 +741,10 @@ void TeleopApp::Impl::step() {
   }
 
   updateEdges(snapshot);
+  // HTTP 命令放在本周期实时控制之后执行：命令里的文件操作（开始录制、删除 episode）
+  // 不会推迟本周期 505 指令的下发；每周期最多一条，突发请求排队到后续周期。
+  processApiCommands(fsm);
+  refreshApiState(fsm);
   logStats();
 }
 
@@ -653,6 +798,9 @@ void TeleopApp::Impl::leaveTeleop(int new_fsm) {
 }
 
 void TeleopApp::Impl::expirePendingSwitch(const std::optional<int>& fsm) {
+  // 只能等真实状态变化（syncFsm 清除标记）或 3 秒超时后清除。
+  // 运控客户端返回非 0（超时、调用失败等）时，请求可能已经送到机器人并被执行，
+  // 不能据此提前清除：退出流程靠这个标记判断"是否还有一条在途的 505 请求"。
   if (!pending_fsm.has_value() || SteadyClock::now() < pending_deadline) {
     return;
   }
@@ -708,30 +856,80 @@ void TeleopApp::Impl::updateEdges(const vr::VrSnapshot& snapshot) {
 }
 
 void TeleopApp::Impl::onXPressed(const std::optional<int>& fsm) {
-  if (!fsm.has_value()) {
-    WBC_LOG_WARN(kLogTag, "X 键：尚未收到 rt/sportmodestate，忽略状态切换");
-    return;
-  }
-  if (pending_fsm.has_value()) {
-    WBC_LOG_DEBUG(kLogTag, "X 键：已请求切换到 {}，等待真实状态变化，忽略本次按键", *pending_fsm);
-    return;
-  }
-  const int next = (*fsm == robot::kFsmWalkRun) ? robot::kFsmTeleop : robot::kFsmWalkRun;
-  loco->requestFsmSwitch(next);
-  pending_fsm = next;
-  pending_deadline = SteadyClock::now() + kFsmSwitchTimeout;
-  WBC_LOG_INFO(kLogTag, "X 键：请求切换运控状态 {} -> {}", *fsm, next);
+  // 801 → 505；其它任何状态（含 802 / 0 / 1 / 706）→ 801。
+  const int next = fsm.value_or(robot::kFsmWalkRun) == robot::kFsmWalkRun ? robot::kFsmTeleop
+                                                                          : robot::kFsmWalkRun;
+  requestFsmSwitch(next, fsm, Source::Controller);
 }
 
-void TeleopApp::Impl::onBPressed() {
+void TeleopApp::Impl::onBPressed() { togglePoseOutput(Source::Controller); }
+
+void TeleopApp::Impl::onYPressed(const std::optional<int>& fsm) {
+  toggleRecording(fsm, Source::Controller);
+}
+
+void TeleopApp::Impl::onAPressed() { deleteLastEpisode(Source::Controller); }
+
+// X 键与 HTTP /switch_fsm 共用：请求切换运控状态。
+// 切换本身由运控线程异步执行；这里只登记"已请求、等待真实状态变化"，
+// 使 X 键在真实状态变化前不会重复请求，退出时也能知道是否要切回 801。
+// HTTP 调用方另外在 HTTP 线程上等待运控线程的执行结果（见 apiSwitchFsm）。
+ActionResult TeleopApp::Impl::requestFsmSwitch(int target, const std::optional<int>& fsm,
+                                               Source source) {
+  const char* who = sourceLabel(source, "X 键");
+  ActionResult result;
+  // 失败时：按键记日志，HTTP 接口由调用方（apiSwitchFsm）记一条带原因的 warning。
+  if (!fsm.has_value()) {
+    if (source == Source::Controller) {
+      WBC_LOG_WARN(kLogTag, "{}：尚未收到 rt/sportmodestate，忽略状态切换", who);
+    }
+    result.error = "尚未收到 rt/sportmodestate，无法切换运控状态";
+    return result;
+  }
+  if (pending_fsm.has_value()) {
+    if (source == Source::Controller) {
+      WBC_LOG_DEBUG(kLogTag, "{}：已请求切换到 {}，等待真实状态变化，忽略本次请求", who,
+                    *pending_fsm);
+    }
+    result.error = "已请求切换到 " + std::to_string(*pending_fsm) + "，请等待真实状态变化后再试";
+    return result;
+  }
+  if (*fsm == target && target != kFsmSquatToggle) {
+    // 机器人已经处于目标状态：不再下发切换请求（否则真实状态不会变化，
+    // 待切换标记会白白保留 3 秒，期间 X 键与后续切换都会被忽略）。
+    // 706 是"蹲起切换"，每次请求都要下发，不能跳过。
+    WBC_LOG_INFO(kLogTag, "{}：已处于 {} 运控状态，无需切换", who, target);
+    result.ok = true;
+    return result;
+  }
+  result.request_id = loco->requestFsmSwitch(target);
+  if (result.request_id == 0) {
+    if (source == Source::Controller) {
+      WBC_LOG_WARN(kLogTag, "{}：运控线程未运行，无法请求切换到 {}", who, target);
+    }
+    result.error = "运控线程未运行，无法切换运控状态";
+    return result;
+  }
+  pending_fsm = target;
+  pending_deadline = SteadyClock::now() + kFsmSwitchTimeout;
+  WBC_LOG_INFO(kLogTag, "{}：请求切换运控状态 {} -> {}", who, *fsm, target);
+  result.ok = true;
+  return result;
+}
+
+// B 键与 HTTP /pause 共用：暂停 / 恢复姿态输出。
+ActionResult TeleopApp::Impl::togglePoseOutput(Source source) {
+  const char* who = sourceLabel(source, "B 键");
+  ActionResult result;
+  result.ok = true;
   if (pose_output_enabled) {
     pose_output_enabled = false;
     recorder->pause();
     robot_yaw.setOutputOffset(robot_yaw.outputYaw());
     smpl_yaw.setOutputOffset(smpl_yaw.outputYaw());
     resampler.reset();
-    WBC_LOG_INFO(kLogTag, "B 键：姿态输出已暂停，继续重复发布最后一帧");
-    return;
+    WBC_LOG_INFO(kLogTag, "{}：姿态输出已暂停，继续重复发布最后一帧", who);
+    return result;
   }
   pose_output_enabled = true;
   recorder->requestResume();
@@ -739,7 +937,9 @@ void TeleopApp::Impl::onBPressed() {
   gmr.reset();
   robot_yaw.reset();  // 锚点清空、输出偏航基准保留，恢复后从暂停前的偏航继续
   smpl_yaw.reset();
-  WBC_LOG_INFO(kLogTag, "B 键：姿态输出已恢复");
+  WBC_LOG_INFO(kLogTag, "{}：姿态输出已恢复", who);
+  result.state = true;
+  return result;
 }
 
 // 上一条 episode 仍在保存时按下的 Y / A 请求：等写盘线程收尾完成后补做。
@@ -754,6 +954,7 @@ void TeleopApp::Impl::retryPendingRecorderRequests() {
   if (pending_record_start) {
     pending_record_start = false;
     if (recorder->start()) {
+      task_count_dirty.store(true);
       WBC_LOG_INFO(kLogTag, "上一条 episode 已保存完成，开始录制");
       speak(kSpeechRecording);
     } else {
@@ -762,55 +963,103 @@ void TeleopApp::Impl::retryPendingRecorderRequests() {
   }
   if (pending_record_delete) {
     pending_record_delete = false;
-    if (!recorder->deleteLastEpisode()) {
+    if (recorder->deleteLastEpisode()) {
+      task_count_dirty.store(true);
+    } else {
       WBC_LOG_DEBUG(kLogTag, "没有可删除的 episode");
     }
   }
 }
 
-void TeleopApp::Impl::onYPressed(const std::optional<int>& fsm) {
+// Y 键与 HTTP /record 共用：开始 / 结束录制（仅在 505 遥操状态下有效）。
+ActionResult TeleopApp::Impl::toggleRecording(const std::optional<int>& fsm, Source source) {
+  const char* who = sourceLabel(source, "Y 键");
+  ActionResult result;
+  // 失败时：按键记日志，HTTP 接口由调用方（apiToggleRecord）记一条带原因的 warning。
   if (!fsm.has_value() || *fsm != robot::kFsmTeleop) {
-    WBC_LOG_DEBUG(kLogTag, "Y 键：仅在 505 遥操状态下有效，当前 {}，忽略", fsmText(fsm));
-    return;
+    if (source == Source::Controller) {
+      WBC_LOG_DEBUG(kLogTag, "{}：仅在 505 遥操状态下有效，当前 {}，忽略", who, fsmText(fsm));
+    }
+    result.state = recorder->isRecording();
+    result.error = "仅在 505 遥操状态下可以开始或结束录制（当前 " + fsmText(fsm) + "）";
+    return result;
   }
   if (recorder->isRecording()) {
     // 立即返回，不阻塞主循环（505 指令继续下发）；保存完成后由回调播报 "Saved"。
     recorder->stop();
     pending_record_start = false;
-    WBC_LOG_INFO(kLogTag, "Y 键：录制已停止，正在后台保存");
-    return;
+    task_count_dirty.store(true);
+    WBC_LOG_INFO(kLogTag, "{}：录制已停止，正在后台保存", who);
+    result.ok = true;
+    return result;
   }
-  if (pending_record_start) {
+  if (source == Source::Api) {
+    // HTTP 调用方需要明确的结果：200 表示录制状态确实已经改变。
+    // 上一条 episode 仍在保存时不代为排队（也不取消按键排队的请求），直接让调用方稍后重试。
+    if (pending_record_start || recorder->isFinalizing()) {
+      result.error = "上一条 episode 仍在保存，请稍后重试";
+      return result;
+    }
+  } else if (pending_record_start) {
     pending_record_start = false;  // 再按一次 Y：取消尚未开始的录制请求
-    WBC_LOG_INFO(kLogTag, "Y 键：已取消等待中的开始录制请求");
-    return;
-  }
-  if (recorder->isFinalizing()) {
+    WBC_LOG_INFO(kLogTag, "{}：已取消等待中的开始录制请求", who);
+    result.ok = true;
+    return result;
+  } else if (recorder->isFinalizing()) {
     pending_record_start = true;
-    WBC_LOG_INFO(kLogTag, "Y 键：上一条 episode 仍在保存，收尾完成后自动开始录制");
-    return;
+    WBC_LOG_INFO(kLogTag, "{}：上一条 episode 仍在保存，收尾完成后自动开始录制", who);
+    result.ok = true;
+    return result;
   }
   if (recorder->start()) {
-    WBC_LOG_INFO(kLogTag, "Y 键：开始录制");
+    task_count_dirty.store(true);
+    WBC_LOG_INFO(kLogTag, "{}：开始录制", who);
     speak(kSpeechRecording);
-  } else {
-    WBC_LOG_ERROR(kLogTag, "Y 键：开始录制失败");
+    result.ok = true;
+    result.state = true;
+    return result;
   }
+  if (source == Source::Controller) {
+    WBC_LOG_ERROR(kLogTag, "{}：开始录制失败", who);
+  }
+  result.error = "开始录制失败";
+  return result;
 }
 
-void TeleopApp::Impl::onAPressed() {
+// A 键与 HTTP /delete_last 共用：删除上一条已保存的 episode。
+ActionResult TeleopApp::Impl::deleteLastEpisode(Source source) {
+  const char* who = sourceLabel(source, "A 键");
+  ActionResult result;
+  // 失败时：按键记日志，HTTP 接口由调用方（apiDeleteLast）记一条带原因的 warning。
   if (recorder->isRecording()) {
-    WBC_LOG_DEBUG(kLogTag, "A 键：正在录制，不能删除上一条 episode");
-    return;
+    if (source == Source::Controller) {
+      WBC_LOG_DEBUG(kLogTag, "{}：正在录制，不能删除上一条 episode", who);
+    }
+    result.error = "正在录制，不能删除上一条 episode";
+    return result;
   }
-  if (recorder->isFinalizing()) {
+  if (source == Source::Api) {
+    // 与 /record 相同：保存未完成时不代为排队，直接让调用方稍后重试。
+    if (pending_record_delete || recorder->isFinalizing()) {
+      result.error = "上一条 episode 仍在保存，请稍后重试";
+      return result;
+    }
+  } else if (recorder->isFinalizing()) {
     pending_record_delete = true;
-    WBC_LOG_INFO(kLogTag, "A 键：上一条 episode 仍在保存，收尾完成后自动删除");
-    return;
+    WBC_LOG_INFO(kLogTag, "{}：上一条 episode 仍在保存，收尾完成后自动删除", who);
+    result.ok = true;
+    return result;
   }
   if (!recorder->deleteLastEpisode()) {
-    WBC_LOG_DEBUG(kLogTag, "A 键：没有可删除的 episode");
+    if (source == Source::Controller) {
+      WBC_LOG_DEBUG(kLogTag, "{}：没有可删除的 episode", who);
+    }
+    result.error = "没有可删除的 episode";
+    return result;
   }
+  task_count_dirty.store(true);
+  result.ok = true;
+  return result;
 }
 
 void TeleopApp::Impl::onGripClick() {
@@ -826,6 +1075,293 @@ void TeleopApp::Impl::onGripClick() {
   WBC_LOG_INFO(kLogTag, "左手 grip 单击：遥操模式切换为 {}（frame {} 维）{}", modeSuffix(mode),
                         modeFrameSize(mode), pose_output_enabled ? "" : "（姿态输出暂停中，补算一帧后保持）");
   speak(modeSpeech(mode));
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 接口
+// ---------------------------------------------------------------------------
+// 线程约定（详见文件头）：
+//   - GET 接口只读主循环刷新的原子镜像，不加锁、不等待；
+//   - POST 接口把命令放进队列，由主循环在本周期实时控制之后执行（每周期最多一条），
+//     HTTP 线程在命令自己的条件变量上等待结果——等待发生在 HTTP 线程上，
+//     主循环只是执行后 notify 一下。
+
+void TeleopApp::Impl::startApiServer() {
+  api::ApiHandlers handlers;
+  handlers.switch_fsm = [this](int target) { return apiSwitchFsm(target); };
+  handlers.get_fsm = [this] { return apiGetFsm(); };
+  handlers.toggle_record = [this] { return apiToggleRecord(); };
+  handlers.get_record_state = [this] { return apiGetRecordState(); };
+  handlers.delete_last = [this] { return apiDeleteLast(); };
+  handlers.toggle_pause = [this] { return apiTogglePause(); };
+  handlers.get_voltage = [this] { return apiGetVoltage(); };
+  handlers.get_task = [this] { return apiGetTask(); };
+
+  const api::ServerConfig server_config;  // 0.0.0.0:8085（API.md）
+  api_accepting.store(true);
+  api_server = std::make_unique<api::ApiServer>(std::move(handlers), server_config);
+  if (!api_server->start()) {
+    api_accepting.store(false);
+    api_server.reset();
+    WBC_LOG_ERROR(kLogTag, "HTTP 接口启动失败（无法监听 {}:{}），本次运行没有 HTTP 接口",
+                  server_config.host, server_config.port);
+    return;
+  }
+  WBC_LOG_INFO(kLogTag, "HTTP 接口已启动：http://{}:{}/api/wbc/...（接口说明见 API.md）",
+                server_config.host, server_config.port);
+}
+
+void TeleopApp::Impl::stopApiServer() {
+  // 先置标志：正在等待主循环或运控线程的请求会立刻放弃并返回 555，
+  // 这样 stop() 里等待在途请求结束不会被拖长。
+  api_accepting.store(false);
+  if (!api_server) {
+    return;
+  }
+  api_server->stop();  // 关闭监听并等待在途请求结束
+  api_server.reset();
+  WBC_LOG_INFO(kLogTag, "HTTP 接口已停止");
+}
+
+// 入队一条命令。队列锁只在指针入队 / 出队时短暂持有，HTTP 线程等待结果时不持有任何锁。
+std::shared_ptr<ApiCommand> TeleopApp::Impl::enqueueApiCommand(ApiCommand::Kind kind, int fsm) {
+  auto command = std::make_shared<ApiCommand>();
+  command->kind = kind;
+  command->fsm = fsm;
+  std::lock_guard<std::mutex> lock(api_queue_mutex);
+  if (!api_accepting.load()) {
+    command->done = true;
+    command->error = "程序正在退出，HTTP 接口不再接受请求";
+    return command;
+  }
+  if (api_commands.size() >= kMaxApiCommands) {
+    command->done = true;
+    command->error = "HTTP 请求过多，请稍后重试";
+    return command;
+  }
+  api_commands.push_back(command);
+  return command;
+}
+
+// 在 HTTP 线程上等待主循环执行完命令。返回 false 表示命令没有被执行（超时或正在退出）。
+bool TeleopApp::Impl::waitApiCommand(const std::shared_ptr<ApiCommand>& command,
+                                     std::chrono::milliseconds timeout) {
+  std::unique_lock<std::mutex> lock(command->done_mutex);
+  const auto deadline = SteadyClock::now() + timeout;
+  while (!command->done) {
+    if (!api_accepting.load() || SteadyClock::now() >= deadline) {
+      command->abandoned = true;  // 主循环不会再执行这条命令
+      return false;
+    }
+    // 分片等待：即使错过主循环的 notify（比如主循环已经退出），也能及时看到放弃条件。
+    command->done_cv.wait_for(lock, kApiPollInterval);
+  }
+  return true;
+}
+
+// 入队并等待：返回空指针表示主循环没有处理这条命令，此时 error 已填好原因。
+std::shared_ptr<ApiCommand> TeleopApp::Impl::runApiCommand(ApiCommand::Kind kind,
+                                                          std::string& error, int fsm) {
+  const auto command = enqueueApiCommand(kind, fsm);
+  if (!waitApiCommand(command, kApiCommandTimeout)) {
+    error = api_accepting.load() ? "主循环未在 2 秒内处理请求"
+                                 : "程序正在退出，HTTP 接口不再接受请求";
+    return nullptr;
+  }
+  return command;
+}
+
+// 主循环每周期调用：按入队顺序执行一条命令，其余留在队列里等后续周期。
+// 队列锁只用于取出一条命令；执行期间持有的是这条命令自己的 done_mutex
+// （HTTP 线程等待时并不持有它），因此不会妨碍其它请求，也不会与其它命令互相等待。
+void TeleopApp::Impl::processApiCommands(const std::optional<int>& fsm) {
+  std::shared_ptr<ApiCommand> command;
+  {
+    std::lock_guard<std::mutex> lock(api_queue_mutex);
+    if (api_commands.empty()) {
+      return;
+    }
+    command = api_commands.front();
+    api_commands.pop_front();
+  }
+  std::unique_lock<std::mutex> lock(command->done_mutex);
+  if (command->abandoned) {
+    command->done = true;  // 调用方已放弃：不执行
+    return;
+  }
+  executeApiCommand(*command, fsm);
+  command->done = true;
+  lock.unlock();
+  command->done_cv.notify_all();
+}
+
+void TeleopApp::Impl::executeApiCommand(ApiCommand& command, const std::optional<int>& fsm) {
+  ActionResult result;
+  switch (command.kind) {
+    case ApiCommand::Kind::SwitchFsm:
+      result = requestFsmSwitch(command.fsm, fsm, Source::Api);
+      break;
+    case ApiCommand::Kind::ToggleRecord:
+      result = toggleRecording(fsm, Source::Api);
+      break;
+    case ApiCommand::Kind::DeleteLast:
+      result = deleteLastEpisode(Source::Api);
+      break;
+    case ApiCommand::Kind::TogglePause:
+      result = togglePoseOutput(Source::Api);
+      break;
+  }
+  // HTTP 线程只有在 done_mutex 下看到 done 之后才会读取这些字段。
+  command.ok = result.ok;
+  command.state = result.state;
+  command.request_id = result.request_id;
+  command.error = result.error;
+}
+
+// 主循环每周期刷新 HTTP 线程读取的状态镜像（放在本周期所有状态变更之后）。
+void TeleopApp::Impl::refreshApiState(const std::optional<int>& fsm) {
+  if (fsm.has_value()) {
+    api_fsm.store(*fsm);
+    api_fsm_known.store(true);
+  }
+  api_recording.store(recorder->isRecording());
+}
+
+// POST /api/wbc/switch_fsm：请求切换运控状态，机器人接受后返回 200。
+// 运控线程执行 SetFsmId 是阻塞调用（最长约 1 秒），这里在 HTTP 线程上等它的结果。
+api::FsmResult TeleopApp::Impl::apiSwitchFsm(int target) {
+  std::string error;
+  const auto command = runApiCommand(ApiCommand::Kind::SwitchFsm, error, target);
+  if (!command) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：切换到 {} 失败：{}", target, error);
+    return {false, target, error};
+  }
+  if (!command->ok) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：切换到 {} 失败：{}", target, command->error);
+    return {false, target, command->error};
+  }
+  if (command->request_id == 0) {
+    return {true, target, {}};  // 机器人已经处于目标状态，没有下发切换请求
+  }
+
+  const auto deadline = SteadyClock::now() + kApiSwitchTimeout;
+  while (api_accepting.load()) {
+    const std::optional<robot::FsmSwitchResult> result = loco->lastSwitchResult();
+    if (result.has_value() && result->request_id >= command->request_id) {
+      if (result->request_id != command->request_id) {
+        // 运控线程只执行最新一次请求：本次请求还没执行就被更新的请求覆盖了。
+        error = "切换请求被更新的请求覆盖";
+      } else if (!result->called) {
+        error = "运控客户端调用失败";
+      } else if (result->code == kLocoClientTimeoutCode) {
+        // 请求已发出但没有在客户端超时内收到回复：机器人仍可能执行这次切换。
+        error = "等待机器人响应超时（返回码 " + std::to_string(result->code) +
+                "），机器人可能仍会执行切换，请以 get_fsm 为准";
+      } else if (result->code != 0) {
+        error = "机器人拒绝切换到 " + std::to_string(target) + "（返回码 " +
+                std::to_string(result->code) + "）";
+      } else {
+        WBC_LOG_INFO(kLogTag, "HTTP 接口：运控状态已切换到 {}", target);
+        return {true, target, {}};
+      }
+      WBC_LOG_WARN(kLogTag, "HTTP 接口：切换到 {} 失败：{}", target, error);
+      return {false, target, error};
+    }
+    if (SteadyClock::now() >= deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(kApiPollInterval);
+  }
+  error = api_accepting.load() ? "等待运控线程执行切换超时" : "程序正在退出，HTTP 接口不再接受请求";
+  WBC_LOG_WARN(kLogTag, "HTTP 接口：切换到 {} 失败：{}", target, error);
+  return {false, target, error};
+}
+
+// GET /api/wbc/get_fsm：当前运控状态（rt/sportmodestate）。
+api::FsmResult TeleopApp::Impl::apiGetFsm() const {
+  if (!api_fsm_known.load()) {
+    return {false, 0, "尚未收到 rt/sportmodestate"};
+  }
+  return {true, api_fsm.load(), {}};
+}
+
+// POST /api/wbc/record：开始 / 结束录制（等同于手柄 Y 键）。
+api::StateResult TeleopApp::Impl::apiToggleRecord() {
+  std::string error;
+  const auto command = runApiCommand(ApiCommand::Kind::ToggleRecord, error);
+  if (!command) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：开始 / 结束录制失败：{}", error);
+    return {false, false, error};
+  }
+  if (!command->ok) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：开始 / 结束录制失败：{}", command->error);
+    return {false, command->state, command->error};
+  }
+  return {true, command->state, {}};
+}
+
+// GET /api/wbc/get_record_state：是否正在录制。
+api::StateResult TeleopApp::Impl::apiGetRecordState() const {
+  return {true, api_recording.load(), {}};
+}
+
+// POST /api/wbc/delete_last：删除上一条已保存的 episode（等同于手柄 A 键）。
+api::SimpleResult TeleopApp::Impl::apiDeleteLast() {
+  std::string error;
+  const auto command = runApiCommand(ApiCommand::Kind::DeleteLast, error);
+  if (!command) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：删除上一条数据失败：{}", error);
+    return {false, error};
+  }
+  if (!command->ok) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：删除上一条数据失败：{}", command->error);
+    return {false, command->error};
+  }
+  return {true, {}};
+}
+
+// POST /api/wbc/pause：暂停 / 恢复姿态输出（等同于手柄 B 键）。
+// 返回的 state：true 表示姿态输出已恢复，false 表示已暂停。
+api::StateResult TeleopApp::Impl::apiTogglePause() {
+  std::string error;
+  const auto command = runApiCommand(ApiCommand::Kind::TogglePause, error);
+  if (!command) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：暂停 / 恢复操作失败：{}", error);
+    return {false, false, error};
+  }
+  if (!command->ok) {
+    WBC_LOG_WARN(kLogTag, "HTTP 接口：暂停 / 恢复操作失败：{}", command->error);
+    return {false, command->state, command->error};
+  }
+  return {true, command->state, {}};
+}
+
+// GET /api/wbc/get_voltage：电池电量百分比（rt/lf/bmsstate 的 soc）。
+// 直接读状态订阅的最新值：这把锁只有电池话题的订阅回调线程会争用，主循环不读电量。
+api::VoltageResult TeleopApp::Impl::apiGetVoltage() const {
+  const std::optional<int> level = robot_state->batteryLevel();
+  if (!level.has_value()) {
+    return {false, 0, "尚未收到 rt/lf/bmsstate"};
+  }
+  if (*level < 0 || *level > 100) {
+    // soc 是 uint8：正常是 0~100 的百分比，收到其它值时按数据异常处理，不伪造百分比。
+    return {false, 0, "电池电量数据异常（soc=" + std::to_string(*level) + "）"};
+  }
+  return {true, *level, {}};
+}
+
+// GET /api/wbc/get_task：任务名、已采集的 episode 数量、目标数量。
+// current 是数据集目录里所有 .mcap 文件的数量：目录扫描在 HTTP 线程上进行并缓存，
+// 主循环不做任何文件操作（见 task_count_dirty 的说明）。
+api::TaskResult TeleopApp::Impl::apiGetTask() {
+  std::lock_guard<std::mutex> lock(task_count_mutex);
+  const auto now = SteadyClock::now();
+  if (task_count_dirty.exchange(false) || now - task_count_time >= kTaskCountTtl) {
+    task_count = countMcapFiles(api_dataset_dir);
+    task_count_time = now;
+  }
+  return {true, config.task_name, std::to_string(task_count),
+          std::to_string(config.total_episodes), {}};
 }
 
 // ---------------------------------------------------------------------------

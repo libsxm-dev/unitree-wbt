@@ -76,6 +76,8 @@ class Recorder {
   // 最近一条 episode 是否已成功保存（stop() 之后由写盘线程在收尾完成时置位）。
   bool episodeSaved() const;
   std::string currentEpisodePath() const;
+  // 数据集存放目录（<dataset_dir>/<task_name>/<YYYY_MM_DD>），构造后不再变化。
+  std::string datasetDirectory() const;
 
   // 提交一帧待记录的控制指令（主循环每次下发指令后调用）。
   //   name         ：该帧下发时使用的控制模式名（actions.name）；

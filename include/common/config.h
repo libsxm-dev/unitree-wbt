@@ -1,7 +1,7 @@
 #pragma once
 // 运行配置与命令行解析。
 //
-// 命令行只允许以下 8 个参数（其它任何参数都会报错退出）：
+// 命令行只允许以下 9 个参数（其它任何参数都会报错退出）：
 //   --eef           末端类型：dex1 | dex1_internal | dex3 | brainco | inspire_ftp | inspire_dfx | none
 //   --control_mode  末端控制方式：controller（手柄 trigger）| hand（手势），默认 controller
 //   --name          505 运控控制模式：_robot | _smpl_stable | _smpl_fast | _arm_loco，默认 _arm_loco
@@ -10,6 +10,8 @@
 //   --task_goal     任务目标
 //   --log_dir       日志目录，默认 <工程目录>/logs
 //   --log_level     日志级别：info | debug，默认 info
+//   --total         该任务的目标 episode 数量（非负整数，默认 0）。只用于 HTTP 接口
+//                   get_task 的返回值，不参与任何控制或录制逻辑。
 
 #include <string>
 
@@ -33,6 +35,7 @@ struct AppConfig {
   std::string task_goal = "default_goal";
   std::string log_dir;      // 日志目录
   std::string log_level = "info";
+  int total_episodes = 0;  // --total：任务目标 episode 数量（仅用于 HTTP 接口 get_task）
 
   // DDS 使用的网卡名，不属于命令行参数：默认 eth0，可用环境变量 WBC_NET_INTERFACE 覆盖。
   std::string network_interface = "eth0";

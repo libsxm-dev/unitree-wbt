@@ -20,6 +20,7 @@ constexpr const char* kTopicTeleopCmd = "rt/fsm/teleop/cmd";      // 505 遥操�
 constexpr const char* kTopicSportModeState = "rt/sportmodestate"; // 当前运控状态（hg SportModeState_）
 constexpr const char* kTopicLowState = "rt/lowstate";             // 关节状态（hg LowState_）
 constexpr const char* kTopicOdomModeState = "rt/odommodestate";   // 里程计（go2 SportModeState_）
+constexpr const char* kTopicBmsState = "rt/lf/bmsstate";          // 电池状态（hg BmsState_）
 
 // 初始化 DDS。必须在创建任何发布者、订阅者或客户端之前调用一次。
 // 失败时抛出 std::runtime_error。

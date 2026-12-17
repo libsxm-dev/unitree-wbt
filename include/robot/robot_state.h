@@ -1,5 +1,5 @@
 #pragma once
-// 机器人状态订阅：运控状态、关节位置、里程计。
+// 机器人状态订阅：运控状态、关节位置、里程计、电池电量。
 
 #include <array>
 #include <memory>
@@ -23,6 +23,9 @@ class RobotStateMonitor {
   // 里程计（rt/odommodestate）：位置 3 维 + 姿态四元数 4 维 (w, x, y, z)。
   // 未收到数据返回 false。
   bool odometry(std::array<double, 7>& position_quaternion) const;
+
+  // 电池电量百分比（rt/lf/bmsstate 的 soc，0~100）。尚未收到数据时返回 std::nullopt。
+  std::optional<int> batteryLevel() const;
 
  private:
   struct Impl;

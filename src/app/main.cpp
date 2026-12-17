@@ -4,7 +4,8 @@
 //   1. 宽松预扫描 --log_dir / --log_level 并初始化日志（保证任何情况下都留下日志文件）；
 //   2. 严格解析命令行（parseArgs 失败时记 error 并以非 0 退出）；
 //   3. 注册 SIGINT / SIGTERM 处理函数（只置原子标志）并忽略 SIGPIPE；
-//   4. 启动 TeleopApp 并运行 50 Hz 主循环；信号到来后由监视线程调用 requestStop()；
+//   4. 启动 TeleopApp（同时在独立线程上启动 HTTP 接口）并运行 50 Hz 主循环；
+//      信号到来后由监视线程调用 requestStop()；
 //   5. 主循环退出后调用 TeleopApp::shutdown() 做有序收尾（清零速度、停止 505 发送流、
 //      机器人处于 505 时切回 801、末端下发 801 预设、保存录制、停止各工作线程）；
 //      收尾期间再按一次 Ctrl+C 会强制结束其中的等待。
@@ -64,7 +65,8 @@ std::string describeConfig(const wbc::AppConfig& config, const std::string& log_
   return "eef=" + std::string(wbc::toString(config.eef)) +
          "，control_mode=" + wbc::toString(config.control_mode) +
          "，name=" + wbc::toString(config.teleop_mode) + "，dataset_dir=" + config.dataset_dir +
-         "，task_name=" + config.task_name + "，log_dir=" + config.log_dir +
+         "，task_name=" + config.task_name + "，total=" +
+         std::to_string(config.total_episodes) + "，log_dir=" + config.log_dir +
          "，网卡=" + config.network_interface + "，日志文件=" + log_file;
 }
 

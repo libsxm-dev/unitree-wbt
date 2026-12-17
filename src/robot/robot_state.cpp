@@ -1,7 +1,7 @@
-// 职责：机器人状态订阅（运控状态、关节位置、里程计）。
+// 职责：机器人状态订阅（运控状态、关节位置、里程计、电池电量）。
 //
-// 三路订阅互相独立：各自持有锁与最新值，一路回调出异常或一路订阅失败
-// 都不影响其它两路。回调只做"加锁、拷贝、返回"，不做任何耗时操作。
+// 四路订阅互相独立：各自持有锁与最新值，一路回调出异常或一路订阅失败
+// 都不影响其它三路。回调只做"加锁、拷贝、返回"，不做任何耗时操作。
 
 #include "robot/robot_state.h"
 
@@ -13,6 +13,7 @@
 #include <utility>
 
 #include <unitree/idl/go2/SportModeState_.hpp>
+#include <unitree/idl/hg/BmsState_.hpp>
 #include <unitree/idl/hg/LowState_.hpp>
 #include <unitree/idl/hg/SportModeState_.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
@@ -30,9 +31,10 @@ constexpr size_t kOdomDim = 7;
 
 using HgSportState = unitree_hg::msg::dds_::SportModeState_;
 using HgLowState = unitree_hg::msg::dds_::LowState_;
+using HgBmsState = unitree_hg::msg::dds_::BmsState_;
 using GoSportState = unitree_go::msg::dds_::SportModeState_;
 
-// 一路订阅对应的最新值。写入（回调线程）与读取（主循环）通过互斥锁隔离。
+// 一路订阅对应的最新值。写入（回调线程）与读取（主循环 / HTTP 线程）通过互斥锁隔离。
 template <typename T>
 class LatestValue {
  public:
@@ -79,15 +81,18 @@ struct RobotStateMonitor::Impl {
   LatestValue<int> fsm_id;
   LatestValue<std::array<double, kJointCount>> joints;
   LatestValue<std::array<double, kOdomDim>> odometry;
+  LatestValue<int> battery_soc;
 
   unitree::robot::ChannelSubscriber<HgSportState> sport_sub;
   unitree::robot::ChannelSubscriber<HgLowState> low_sub;
   unitree::robot::ChannelSubscriber<GoSportState> odom_sub;
+  unitree::robot::ChannelSubscriber<HgBmsState> bms_sub;
 
   Impl()
       : sport_sub(kTopicSportModeState),
         low_sub(kTopicLowState),
-        odom_sub(kTopicOdomModeState) {}
+        odom_sub(kTopicOdomModeState),
+        bms_sub(kTopicBmsState) {}
 
   void start() {
     if (!isDdsInitialized()) {
@@ -103,6 +108,9 @@ struct RobotStateMonitor::Impl {
     initSubscriber(odom_sub, kTopicOdomModeState, [this](const void* msg) {
       guardedCallback(kTopicOdomModeState, [&] { onOdomModeState(msg); });
     });
+    initSubscriber(bms_sub, kTopicBmsState, [this](const void* msg) {
+      guardedCallback(kTopicBmsState, [&] { onBmsState(msg); });
+    });
   }
 
   // 关闭订阅。CloseChannel 会等待该订阅的回调线程退出，之后不会再有回调进入。
@@ -110,6 +118,7 @@ struct RobotStateMonitor::Impl {
     sport_sub.CloseChannel();
     low_sub.CloseChannel();
     odom_sub.CloseChannel();
+    bms_sub.CloseChannel();
   }
 
  private:
@@ -158,6 +167,13 @@ struct RobotStateMonitor::Impl {
       WBC_LOG_INFO(kLogTag, "已收到 {} 数据", kTopicOdomModeState);
     }
   }
+
+  void onBmsState(const void* msg) {
+    const auto& bms = *static_cast<const HgBmsState*>(msg);
+    if (battery_soc.store(static_cast<int>(bms.soc()))) {
+      WBC_LOG_INFO(kLogTag, "已收到 {} 数据", kTopicBmsState);
+    }
+  }
 };
 
 RobotStateMonitor::RobotStateMonitor() : impl_(std::make_unique<Impl>()) { impl_->start(); }
@@ -178,6 +194,14 @@ bool RobotStateMonitor::jointPositions(std::array<double, 29>& q) const {
 
 bool RobotStateMonitor::odometry(std::array<double, 7>& position_quaternion) const {
   return impl_->odometry.load(position_quaternion);
+}
+
+std::optional<int> RobotStateMonitor::batteryLevel() const {
+  int value = 0;
+  if (!impl_->battery_soc.load(value)) {
+    return std::nullopt;
+  }
+  return value;
 }
 
 }  // namespace wbc::robot

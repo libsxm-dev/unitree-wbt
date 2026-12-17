@@ -68,6 +68,7 @@ add_library(wbc_thirdparty INTERFACE)
 target_include_directories(wbc_thirdparty INTERFACE
   ${WBC_LIBS_DIR}/spdlog/include
   ${WBC_LIBS_DIR}/nlohmann/include
+  ${WBC_LIBS_DIR}/httplib/include
   ${WBC_LIBS_DIR}/mcap
   ${WBC_LIBS_DIR}/inspire_idl)
 
@@ -86,7 +87,7 @@ target_compile_definitions(wbc_options INTERFACE WBC_PROJECT_ROOT="${CMAKE_CURRE
 set(CMAKE_BUILD_RPATH "${WBC_DDS_LIB_DIR};${WBC_JPEG_LIB_DIR}")
 set(CMAKE_INSTALL_RPATH "${WBC_DDS_LIB_DIR};${WBC_JPEG_LIB_DIR}")
 
-foreach(module common vr retarget hand robot eef record app)
+foreach(module common vr retarget hand robot eef record api app)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/${module}/CMakeLists.txt)
     add_subdirectory(src/${module})
   endif()

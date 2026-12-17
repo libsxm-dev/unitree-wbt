@@ -9,7 +9,8 @@ target_link_libraries(wbc_pico_teleop_cpp PRIVATE
   wbc_hand
   wbc_robot
   wbc_eef
-  wbc_record)
+  wbc_record
+  wbc_api)
 
 set_target_properties(wbc_pico_teleop_cpp PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
