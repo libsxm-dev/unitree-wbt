@@ -12,8 +12,8 @@ This project provides a whole-body data collection solution for Unitree teleoper
 | `src/` | Source code for VR communication, joint remapping, and other functions |
 | `libs/` | Third-party dependencies |
 | `assets/` | Robot models |
-| `services/` | Integrated service executables (`image_server`, `wbc_web`, `brainco_hand`, `inspire_driver`, `inspire_h1_sdk`, `remote_start`) |
-| `build.sh` | Clean build and offline deployment packager for WBC-Toolbox |
+| `services/` | Integrated `image_server` service (D435i/D405/stereo USB capture, UDP streaming, PICO H.264 stream, HTTP camera API; see [services/image_server/README.md](services/image_server/README.md)) |
+| `build.sh` | Clean build and offline deployment packager (`wbc_pico_teleop_cpp` + `image_server`) |
 
 Module breakdown:
 
@@ -41,13 +41,11 @@ mkdir build && cd build && cmake .. && make -j8
 
 > Requires CMake >= 3.16 and a compiler with C++17 support. Supports x86_64 and aarch64.
 
-Additional dependencies when building integrated services (`-DWBC_BUILD_SERVICES=ON`, enabled by default; disable with `-DWBC_BUILD_SERVICES=OFF`):
+Additional dependencies when building integrated `image_server` (`-DWBC_BUILD_SERVICES=ON`, enabled by default; disable with `-DWBC_BUILD_SERVICES=OFF`):
 
-- `image_server`: `libzstd-dev`, `libzmq3-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev`, `pkg-config` (RealSense support uses bundled `libs/realsense2`)
-- `wbc_web`: OpenCV, OpenSSL (>= 1.1.1; OpenSSL 3.x required without modifying bundled `libs/httplib`), `libzmq3-dev`
-- `inspire_h1_sdk` (optional, `-DWBC_BUILD_INSPIRE_H1=ON`): `Boost.ProgramOptions`, `yaml-cpp`
+- `image_server`: `libzstd-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev`, `pkg-config` (RealSense support uses bundled dual-arch `libs/realsense2`; defaults to local unicast `127.0.0.1:8823`, configurable in `services/image_server/configs/camera.config`)
 
-To produce an offline deployment archive compatible with WBC-Toolbox:
+To produce an offline deployment archive:
 
 ```bash
 ./build.sh

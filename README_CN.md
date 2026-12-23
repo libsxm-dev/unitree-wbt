@@ -12,8 +12,8 @@
 | `src/` | VR通信、关节重映射等功能源码 |
 | `libs/` | 第三方依赖 |
 | `assets/` | 机器人模型 |
-| `services/` | 一体化服务程序（`image_server`、`wbc_web`、`brainco_hand`、`inspire_driver`、`inspire_h1_sdk`、`remote_start`） |
-| `build.sh` | 干净构建与 WBC-Toolbox 离线部署打包脚本 |
+| `services/` | 集成 `image_server` 服务（D435i/D405/双目采集、UDP 推流、PICO H.264 推流、HTTP 相机接口，见 [services/image_server/README_CN.md](services/image_server/README_CN.md)） |
+| `build.sh` | 干净构建与离线部署打包脚本（`wbc_pico_teleop_cpp` + `image_server`） |
 
 模块划分：
 
@@ -41,13 +41,11 @@ mkdir build && cd build && cmake .. && make -j8
 
 > 需要 CMake ≥ 3.16 与支持 C++17 的编译器；支持 x86_64 与 aarch64。
 
-构建一体化服务程序（默认 `-DWBC_BUILD_SERVICES=ON`，可通过 `-DWBC_BUILD_SERVICES=OFF` 关闭）时的额外依赖：
+构建集成 `image_server`（默认 `-DWBC_BUILD_SERVICES=ON`，可通过 `-DWBC_BUILD_SERVICES=OFF` 关闭）时的额外依赖：
 
-- `image_server`：`libzstd-dev`、`libzmq3-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`pkg-config`（RealSense 使用仓库自带的 `libs/realsense2`）
-- `wbc_web`：OpenCV、OpenSSL（≥ 1.1.1；不修改仓库自带 `libs/httplib` 时需 OpenSSL 3.x）、`libzmq3-dev`
-- `inspire_h1_sdk`（可选，`-DWBC_BUILD_INSPIRE_H1=ON`）：`Boost.ProgramOptions`、`yaml-cpp`
+- `image_server`：`libzstd-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`pkg-config`（RealSense 使用仓库自带双架构 `libs/realsense2`；默认本机单播 `127.0.0.1:8823`，可在 `services/image_server/configs/camera.config` 配置）
 
-生成适配 WBC-Toolbox 的离线部署包：
+生成离线部署包：
 
 ```bash
 ./build.sh

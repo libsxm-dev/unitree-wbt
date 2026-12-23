@@ -84,8 +84,19 @@ target_compile_options(wbc_options INTERFACE -Wall -Wextra -Wpedantic)
 
 target_compile_definitions(wbc_options INTERFACE WBC_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 
-set(CMAKE_BUILD_RPATH "${WBC_DDS_LIB_DIR};${WBC_JPEG_LIB_DIR}")
-set(CMAKE_INSTALL_RPATH "${WBC_DDS_LIB_DIR};${WBC_JPEG_LIB_DIR}")
+# Separate build-tree and install-tree RPATHs:
+# - Default developer builds run directly from the build directory without LD_LIBRARY_PATH.
+# - Install trees and build.sh (which sets -DCMAKE_BUILD_WITH_INSTALL_RPATH=TRUE) use $ORIGIN.
+if(NOT DEFINED CMAKE_BUILD_WITH_INSTALL_RPATH)
+  set(CMAKE_BUILD_WITH_INSTALL_RPATH OFF)
+endif()
+if(NOT DEFINED CMAKE_BUILD_RPATH)
+  set(CMAKE_BUILD_RPATH "${WBC_DDS_LIB_DIR};${WBC_JPEG_LIB_DIR};${WBC_LIBS_DIR}/realsense2/lib/${WBC_ARCH}")
+endif()
+if(NOT DEFINED CMAKE_INSTALL_RPATH)
+  set(CMAKE_INSTALL_RPATH "$ORIGIN/libs;$ORIGIN/lib;$ORIGIN/../libs;$ORIGIN/../lib")
+endif()
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--disable-new-dtags")
 
 # 构建的模块清单。单独验证某个模块时可以覆盖，例如 -DWBC_MODULES="common;robot"。
 set(WBC_MODULES common vr retarget hand robot eef record api manip mobile video app
@@ -96,3 +107,8 @@ foreach(module ${WBC_MODULES})
   endif()
 endforeach()
 
+# Integrated image_server service (UDP streaming, D435i/D405/USB capture, PICO H.264 stream, HTTP API).
+option(WBC_BUILD_SERVICES "Build integrated image_server service" ON)
+if(WBC_BUILD_SERVICES)
+  add_subdirectory(services/image_server)
+endif()
