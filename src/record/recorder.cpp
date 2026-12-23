@@ -211,6 +211,9 @@ struct PendingFrame {
   std::vector<double> robot_q_current;
   std::vector<double> hand_state;
   std::vector<double> hand_cmd;
+  // 两个 IMU 的 13 维数据（骨盆取 rt/lowstate，躯干取 rt/secondary_imu）；未收到数据时为全 0。
+  robot::ImuSample pelvis_imu{};
+  robot::ImuSample torso_imu{};
   // 图像快照（只读引用，不拷贝像素）；缺图或超时的路为空。
   std::shared_ptr<const ImageFrame> head;         // 头部双目 JPEG（1280x480）
   std::shared_ptr<const ImageFrame> left_rgb;     // 左腕 JPEG
@@ -277,6 +280,8 @@ struct Recorder::Impl {
 
   std::atomic<bool> warned_odometry{false};
   std::atomic<bool> warned_joints{false};
+  std::atomic<bool> warned_pelvis_imu{false};
+  std::atomic<bool> warned_torso_imu{false};
 
   // 高频告警的限频器（采样线程 / 写盘线程各一个）。
   WarnLimiter drop_warn{kWarnInterval};
@@ -438,6 +443,8 @@ struct Recorder::Impl {
     resume_pending = false;
     warned_odometry.store(false);
     warned_joints.store(false);
+    warned_pelvis_imu.store(false);
+    warned_torso_imu.store(false);
     // 采样网格从当前时刻开始；start() 之前的提交不算新提交，不产生帧。
     sampled_seq = submit_seq;
     restartSampleGrid(std::chrono::steady_clock::now());
@@ -644,6 +651,7 @@ struct Recorder::Impl {
         frame.robot_q_current = snapshotRobotQ();
         frame.hand_state = hand_state.state();
         frame.hand_cmd = hand_state.command();
+        snapshotImu(frame);
         snapshotImages(frame);
         lock.lock();
 
@@ -731,6 +739,16 @@ struct Recorder::Impl {
     return q;
   }
 
+  // imu：骨盆 IMU 取 rt/lowstate，躯干 IMU 取 rt/secondary_imu；未收到数据时填 0 并只告警一次。
+  void snapshotImu(PendingFrame& frame) {
+    if (!robot_state.pelvisImu(frame.pelvis_imu) && !warned_pelvis_imu.exchange(true)) {
+      WBC_LOG_WARN(kLogTag, "尚未收到 rt/lowstate 中的骨盆 IMU，pelvis_imu 暂填 0");
+    }
+    if (!robot_state.torsoImu(frame.torso_imu) && !warned_torso_imu.exchange(true)) {
+      WBC_LOG_WARN(kLogTag, "尚未收到 rt/secondary_imu，torso_imu 暂填 0");
+    }
+  }
+
   // 图像快照只取引用（latestShared），不在采样线程上拷贝整帧像素。
   void snapshotImages(PendingFrame& frame) {
     image_receiver.latestShared(ImageId::HeadStereo, frame.head);
@@ -795,6 +813,11 @@ struct Recorder::Impl {
          {
              {"robot_q_current", frame.robot_q_current},
              {"hand_state", frame.hand_state},
+             {"imu",
+              {
+                  {"torso_imu", frame.torso_imu},
+                  {"pelvis_imu", frame.pelvis_imu},
+              }},
          }},
         {"actions",
          {

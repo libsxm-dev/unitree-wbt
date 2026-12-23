@@ -1,7 +1,7 @@
-// 职责：机器人状态订阅（运控状态、关节位置、里程计、电池电量）。
+// 职责：机器人状态订阅（运控状态、关节位置、里程计、电池电量、骨盆与躯干 IMU）。
 //
-// 四路订阅互相独立：各自持有锁与最新值，一路回调出异常或一路订阅失败
-// 都不影响其它三路。回调只做"加锁、拷贝、返回"，不做任何耗时操作。
+// 各路订阅互相独立：各自持有锁与最新值，一路回调出异常或一路订阅失败
+// 都不影响其它路。回调只做"加锁、拷贝、返回"，不做任何耗时操作。
 
 #include "robot/robot_state.h"
 
@@ -14,6 +14,7 @@
 
 #include <unitree/idl/go2/SportModeState_.hpp>
 #include <unitree/idl/hg/BmsState_.hpp>
+#include <unitree/idl/hg/IMUState_.hpp>
 #include <unitree/idl/hg/LowState_.hpp>
 #include <unitree/idl/hg/SportModeState_.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
@@ -33,6 +34,7 @@ constexpr size_t kOdomDim = 7;
 using HgSportState = unitree_hg::msg::dds_::SportModeState_;
 using HgLowState = unitree_hg::msg::dds_::LowState_;
 using HgBmsState = unitree_hg::msg::dds_::BmsState_;
+using HgImu = unitree_hg::msg::dds_::IMUState_;
 using GoSportState = unitree_go::msg::dds_::SportModeState_;
 
 // 一路订阅对应的最新值。写入（回调线程）与读取（主循环 / HTTP 线程）通过互斥锁隔离。
@@ -84,18 +86,22 @@ struct RobotStateMonitor::Impl {
   LatestValue<std::array<double, kOdomDim>> odometry;
   LatestValue<int> battery_soc;
   LatestValue<LowStateSnapshot> low_state;
+  LatestValue<ImuSample> pelvis_imu;  // rt/lowstate 的 imu_state
+  LatestValue<ImuSample> torso_imu;   // rt/secondary_imu
   uint64_t bad_crc_count = 0;
 
   unitree::robot::ChannelSubscriber<HgSportState> sport_sub;
   unitree::robot::ChannelSubscriber<HgLowState> low_sub;
   unitree::robot::ChannelSubscriber<GoSportState> odom_sub;
   unitree::robot::ChannelSubscriber<HgBmsState> bms_sub;
+  unitree::robot::ChannelSubscriber<HgImu> secondary_imu_sub;
 
   Impl()
       : sport_sub(kTopicSportModeState),
         low_sub(kTopicLowState),
         odom_sub(kTopicOdomModeState),
-        bms_sub(kTopicBmsState) {}
+        bms_sub(kTopicBmsState),
+        secondary_imu_sub(kTopicSecondaryImu) {}
 
   void start() {
     if (!isDdsInitialized()) {
@@ -114,6 +120,9 @@ struct RobotStateMonitor::Impl {
     initSubscriber(bms_sub, kTopicBmsState, [this](const void* msg) {
       guardedCallback(kTopicBmsState, [&] { onBmsState(msg); });
     });
+    initSubscriber(secondary_imu_sub, kTopicSecondaryImu, [this](const void* msg) {
+      guardedCallback(kTopicSecondaryImu, [&] { onSecondaryImu(msg); });
+    });
   }
 
   // 关闭订阅。CloseChannel 会等待该订阅的回调线程退出，之后不会再有回调进入。
@@ -122,6 +131,7 @@ struct RobotStateMonitor::Impl {
     low_sub.CloseChannel();
     odom_sub.CloseChannel();
     bms_sub.CloseChannel();
+    secondary_imu_sub.CloseChannel();
   }
 
  private:
@@ -171,6 +181,9 @@ struct RobotStateMonitor::Impl {
       snapshot.motor_state[static_cast<size_t>(i)] = motor.motorstate();
     }
     snapshot.received_at = std::chrono::steady_clock::now();
+    if (pelvis_imu.store(toImuSample(state.imu_state()))) {
+      WBC_LOG_INFO(kLogTag, "已收到 {} 中的骨盆 IMU 数据", kTopicLowState);
+    }
     if (low_state.store(snapshot)) {
       WBC_LOG_INFO(kLogTag, "已收到 CRC 校验通过的 {} 完整状态（mode_machine {}）", kTopicLowState,
                    snapshot.mode_machine);
@@ -191,6 +204,27 @@ struct RobotStateMonitor::Impl {
     }
     if (odometry.store(value)) {
       WBC_LOG_INFO(kLogTag, "已收到 {} 数据", kTopicOdomModeState);
+    }
+  }
+
+  // IMU 状态 → 13 维：四元数 4、陀螺仪 3、加速度计 3、欧拉角 3（保持消息里的顺序）。
+  static ImuSample toImuSample(const HgImu& imu) {
+    ImuSample sample{};
+    for (size_t i = 0; i < 4; ++i) {
+      sample[i] = imu.quaternion()[i];
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      sample[4 + i] = imu.gyroscope()[i];
+      sample[7 + i] = imu.accelerometer()[i];
+      sample[10 + i] = imu.rpy()[i];
+    }
+    return sample;
+  }
+
+  void onSecondaryImu(const void* msg) {
+    const auto& imu = *static_cast<const HgImu*>(msg);
+    if (torso_imu.store(toImuSample(imu))) {
+      WBC_LOG_INFO(kLogTag, "已收到 {}（躯干 IMU）数据", kTopicSecondaryImu);
     }
   }
 
@@ -233,5 +267,7 @@ std::optional<int> RobotStateMonitor::batteryLevel() const {
 bool RobotStateMonitor::lowStateSnapshot(LowStateSnapshot& out) const {
   return impl_->low_state.load(out);
 }
+bool RobotStateMonitor::pelvisImu(ImuSample& out) const { return impl_->pelvis_imu.load(out); }
+bool RobotStateMonitor::torsoImu(ImuSample& out) const { return impl_->torso_imu.load(out); }
 
 }  // namespace wbc::robot

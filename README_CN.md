@@ -118,6 +118,7 @@ MCAP 文件包含的两个通道：
 | `depths` | `depth_0` 左腕深度、`depth_1` 右腕深度，每项为 `{encoding, width, height, channels, data}`。深度按 image_server 广播的格式逐帧自动选择流程（未压缩流编码为 16 位 PNG，zstd 流原样保存），`encoding` 含义见下方说明 |
 | `states.robot_q_current` | 36 维：里程计 7（位置 3 + 四元数 4，w, x, y, z）+ 29 个关节位置 |
 | `states.hand_state` | 末端状态，维度取决于末端类型 |
+| `states.imu` | 躯干与骨盆 IMU：`torso_imu` 取自 `rt/secondary_imu`，`pelvis_imu` 取自 `rt/lowstate` 的 `imu_state`。两者各 13 维，顺序相同：0-3 四元数（w, x, y, z）、4-6 陀螺仪、7-9 加速度计、10-12 欧拉角（roll, pitch, yaw）。某一来源尚未收到数据时，对应数组填 0 |
 | `actions.name` | 该帧下发时的发送流名称（含模式后缀） |
 | `actions.frame` | 该帧下发的指令；`_arm_loco` 为 14 维手臂 + 3 维速度 (vx, vy, vyaw)，共 17 维 |
 | `actions.hand_cmd` | 该帧下发的末端指令，维度取决于末端类型 |

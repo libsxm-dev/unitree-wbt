@@ -140,6 +140,7 @@ Per-frame fields:
 | `depths` | `depth_0` is left wrist depth and `depth_1` is right wrist depth. Each item has the form `{encoding, width, height, channels, data}`. The encoding is selected automatically for each frame according to the format broadcast by image_server (uncompressed streams are encoded as 16-bit PNG; zstd streams are stored as-is). See below for the meaning of `encoding`. |
 | `states.robot_q_current` | 36 dimensions: 7 for odometry (position 3 + quaternion 4, w, x, y, z) + positions of 29 joints |
 | `states.hand_state` | End-effector state; dimensions depend on the end-effector type |
+| `states.imu` | Torso and pelvis IMU: `torso_imu` comes from `rt/secondary_imu`, `pelvis_imu` from `imu_state` of `rt/lowstate`. Each has 13 dimensions in the same order: 0-3 quaternion (w, x, y, z), 4-6 gyroscope, 7-9 accelerometer, 10-12 Euler angles (roll, pitch, yaw). An array is filled with zeros while its source has not been received yet |
 | `actions.name` | Name of the outgoing stream for that frame (including the mode suffix) |
 | `actions.frame` | Command sent for that frame; `_arm_loco` has 14 arm dimensions + 3 speed dimensions (vx, vy, vyaw), 17 dimensions in total |
 | `actions.hand_cmd` | End-effector command sent for that frame; dimensions depend on the end-effector type |

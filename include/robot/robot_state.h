@@ -11,6 +11,10 @@ namespace wbc::robot {
 
 // rt/lowstate 的电机数量（hg LowState_ / LowCmd_ 固定 35 个槽位）。
 constexpr int kMotorCount = 35;
+// 一个 IMU 的 13 维数据，顺序与 hg IMUState_ 一致：
+// 四元数 4（0-3）、陀螺仪 3（4-6）、加速度计 3（7-9）、欧拉角 3（10-12）。
+constexpr int kImuDims = 13;
+using ImuSample = std::array<double, kImuDims>;
 
 // rt/lowstate 的一帧快照。只接受 CRC 校验通过的数据：
 // lowcmd 控制建立在这些数值上，损坏的状态帧必须丢弃。
@@ -44,6 +48,10 @@ class RobotStateMonitor {
 
   // 全部 35 个电机的最新状态（CRC 校验通过）。尚未收到有效数据时返回 false。
   bool lowStateSnapshot(LowStateSnapshot& out) const;
+  // 骨盆 IMU（rt/lowstate 的 imu_state，只取 CRC 校验通过的帧）。尚未收到有效数据时返回 false。
+  bool pelvisImu(ImuSample& out) const;
+  // 躯干 IMU（rt/secondary_imu）。尚未收到数据时返回 false。
+  bool torsoImu(ImuSample& out) const;
 
  private:
   struct Impl;
