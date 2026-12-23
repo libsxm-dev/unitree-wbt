@@ -43,7 +43,7 @@ mkdir build && cd build && cmake .. && make -j8
 
 Additional dependencies when building integrated services (`-DWBC_BUILD_SERVICES=ON`, enabled by default; disable with `-DWBC_BUILD_SERVICES=OFF`):
 
-- `image_server`: `libzstd-dev`, `libzmq3-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev`, `pkg-config` (RealSense support uses bundled `libs/realsense2`)
+- `image_server`: `libzstd-dev`, `libzmq3-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev`, `pkg-config` (RealSense support uses bundled `libs/realsense2`; defaults to local unicast `127.0.0.1:8823` and local ZMQ preview `127.0.0.1` at 15 FPS / quality 80, configurable in `camera.config`)
 - `wbc_web`: OpenCV, OpenSSL (>= 1.1.1; OpenSSL 3.x required without modifying bundled `libs/httplib`), `libzmq3-dev`
 - `inspire_h1_sdk` (optional, `-DWBC_BUILD_INSPIRE_H1=ON`): `Boost.ProgramOptions`, `yaml-cpp`
 

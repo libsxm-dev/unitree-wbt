@@ -43,7 +43,7 @@ mkdir build && cd build && cmake .. && make -j8
 
 构建一体化服务程序（默认 `-DWBC_BUILD_SERVICES=ON`，可通过 `-DWBC_BUILD_SERVICES=OFF` 关闭）时的额外依赖：
 
-- `image_server`：`libzstd-dev`、`libzmq3-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`pkg-config`（RealSense 使用仓库自带的 `libs/realsense2`）
+- `image_server`：`libzstd-dev`、`libzmq3-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`pkg-config`（RealSense 使用仓库自带的 `libs/realsense2`；默认本机单播 `127.0.0.1:8823` 及本机 ZMQ 预览 `127.0.0.1`、15 FPS / 质量 80，可在 `camera.config` 配置）
 - `wbc_web`：OpenCV、OpenSSL（≥ 1.1.1；不修改仓库自带 `libs/httplib` 时需 OpenSSL 3.x）、`libzmq3-dev`
 - `inspire_h1_sdk`（可选，`-DWBC_BUILD_INSPIRE_H1=ON`）：`Boost.ProgramOptions`、`yaml-cpp`
 
