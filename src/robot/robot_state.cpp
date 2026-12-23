@@ -20,6 +20,7 @@
 
 #include "common/logging.h"
 #include "robot/dds.h"
+#include "robot/lowcmd_crc.h"
 
 namespace wbc::robot {
 namespace {
@@ -82,6 +83,8 @@ struct RobotStateMonitor::Impl {
   LatestValue<std::array<double, kJointCount>> joints;
   LatestValue<std::array<double, kOdomDim>> odometry;
   LatestValue<int> battery_soc;
+  LatestValue<LowStateSnapshot> low_state;
+  uint64_t bad_crc_count = 0;
 
   unitree::robot::ChannelSubscriber<HgSportState> sport_sub;
   unitree::robot::ChannelSubscriber<HgLowState> low_sub;
@@ -141,13 +144,36 @@ struct RobotStateMonitor::Impl {
   }
 
   void onLowState(const void* msg) {
-    const auto& motors = static_cast<const HgLowState*>(msg)->motor_state();
+    const auto& state = *static_cast<const HgLowState*>(msg);
+    const auto& motors = state.motor_state();
     std::array<double, kJointCount> q{};
     for (size_t i = 0; i < kJointCount; ++i) {
       q[i] = motors[i].q();
     }
     if (joints.store(q)) {
       WBC_LOG_INFO(kLogTag, "已收到 {} 数据", kTopicLowState);
+    }
+
+    // 完整快照只接受 CRC 正确的帧；首次与每 1000 次记一条日志，避免刷屏。
+    if (state.crc() != frameCrc(&state, sizeof(HgLowState))) {
+      if (bad_crc_count++ % 1000 == 0) {
+        WBC_LOG_WARN(kLogTag, "{} 的 CRC 校验失败（累计 {} 次），该帧已丢弃", kTopicLowState,
+                     bad_crc_count);
+      }
+      return;
+    }
+    LowStateSnapshot snapshot;
+    snapshot.mode_machine = static_cast<int>(state.mode_machine());
+    for (int i = 0; i < kMotorCount; ++i) {
+      const auto& motor = motors[static_cast<size_t>(i)];
+      snapshot.q[static_cast<size_t>(i)] = motor.q();
+      snapshot.dq[static_cast<size_t>(i)] = motor.dq();
+      snapshot.motor_state[static_cast<size_t>(i)] = motor.motorstate();
+    }
+    snapshot.received_at = std::chrono::steady_clock::now();
+    if (low_state.store(snapshot)) {
+      WBC_LOG_INFO(kLogTag, "已收到 CRC 校验通过的 {} 完整状态（mode_machine {}）", kTopicLowState,
+                   snapshot.mode_machine);
     }
   }
 
@@ -202,6 +228,10 @@ std::optional<int> RobotStateMonitor::batteryLevel() const {
     return std::nullopt;
   }
   return value;
+}
+
+bool RobotStateMonitor::lowStateSnapshot(LowStateSnapshot& out) const {
+  return impl_->low_state.load(out);
 }
 
 }  // namespace wbc::robot

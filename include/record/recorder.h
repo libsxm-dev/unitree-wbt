@@ -79,6 +79,10 @@ class Recorder {
   // 数据集存放目录（<dataset_dir>/<task_name>/<YYYY_MM_DD>），构造后不再变化。
   std::string datasetDirectory() const;
 
+  // 取图像服务某一路最近一帧完整图像的只读快照（只复制指针，不拷贝图像数据）。
+  // 语义同 ImageStreamReceiver::latestShared()：流不存在或超时未更新时返回 false。
+  bool latestImage(ImageId id, std::shared_ptr<const ImageFrame>& frame) const;
+
   // 提交一帧待记录的控制指令（主循环每次下发指令后调用）。
   //   name         ：该帧下发时使用的控制模式名（actions.name）；
   //   action_frame ：actions.frame 的内容。

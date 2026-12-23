@@ -3,8 +3,9 @@
 //
 // 各末端的维度与话题（与旧版一致）：
 //   dex3          14（左 7 + 右 7）  rt/dex3/{left,right}/{state,cmd}
-//   dex1          2                  rt/dex1/{left,right}/{state,cmd}，数值 q / 5.5
-//   dex1_internal 2                  指令取 rt/hand_sdk，状态取 rt/lowstate 电机 31 / 33，数值 q / 5.5
+//   dex1          2                  G1D / H2D：rt/dex1/{left,right}/{state,cmd}；wbc：状态取 rt/lowstate 电机 31 / 33，
+//   dex1_internal 2                  指令取 rt/hand_sdk（电机 0 / 2）。dex1_internal 的 G1D / H2D：状态同上，
+//                                    指令取 rt/lowcmd（电机 31 / 33）。数值 q / 5.5
 //   brainco       12（左 6 + 右 6）  rt/brainco/{left,right}/{state,cmd}
 //   inspire_ftp   12（左 6 + 右 6）  rt/inspire_hand/{state,ctrl}/{l,r}，数值 angle / 1000
 //   inspire_dfx   12                 与 inspire_ftp 相同（wbc 场景下的约定）
@@ -19,7 +20,8 @@ namespace wbc::eef {
 
 class HandStateMonitor {
  public:
-  explicit HandStateMonitor(EefType eef);
+  // robot：dex1 / dex1_internal 的指令来源——wbc 为 rt/hand_sdk，g1d / h2d 为 rt/lowcmd。
+  explicit HandStateMonitor(EefType eef, RobotType robot = RobotType::Wbc);
   ~HandStateMonitor();
   HandStateMonitor(const HandStateMonitor&) = delete;
   HandStateMonitor& operator=(const HandStateMonitor&) = delete;

@@ -157,7 +157,7 @@ class ControllerBase : public HandController {
 // 非 dex3 末端的公共逻辑：trigger 只决定开/合两个状态，预设只区分行走与遥操。
 class TriggerController : public ControllerBase {
  protected:
-  // walking_closes_hand：行走预设是否让手收拢（dex1 两种预设都是张开）。
+  // walking_closes_hand：行走预设是否让手收拢。dex1 / dex1_internal 不走这里（没有预设）。
   TriggerController(EefType eef, int retarget_size, bool walking_closes_hand)
       : ControllerBase(eef, retarget_size), walking_closes_hand_(walking_closes_hand) {}
 
@@ -184,8 +184,11 @@ class TriggerController : public ControllerBase {
 };
 
 // 各末端控制器的构造入口（定义在各自的源文件中）。
-std::unique_ptr<HandController> makeDex1Controller();
-std::unique_ptr<HandController> makeDex1InternalController();
+// dex1 / dex1_internal：wbc 走 rt/hand_sdk，g1d / h2d 把夹爪值交给 lowcmd 手臂控制线程。
+std::unique_ptr<HandController> makeDex1Controller(
+    RobotType robot, std::function<void(double, double, bool, bool)> lowcmd_sink);
+std::unique_ptr<HandController> makeDex1InternalController(
+    RobotType robot, std::function<void(double, double, bool, bool)> lowcmd_sink);
 std::unique_ptr<HandController> makeDex3Controller();
 std::unique_ptr<HandController> makeBraincoController();
 std::unique_ptr<HandController> makeInspireController();

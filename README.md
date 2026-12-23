@@ -9,19 +9,23 @@ This project provides a whole-body data collection solution for Unitree teleoper
 | `include/` | Interface header files for each module |
 | `src/` | Source code for VR communication, joint remapping, and other functions |
 | `libs/` | Third-party dependencies |
+| `assets/` | Robot models |
 
 Module breakdown:
 
 | Module | Function |
 |---|---|
 | `common` | Math library, logging, configuration, and command-line parsing |
-| `vr` | XRoboToolkit PC-side service |
-| `retarget` | Whole-body resampling, GMR whole-body and dual-arm retargeting, SMPL poses, and yaw anchoring |
+| `vr` | XRoboToolkit PC-side service (TCP data link and UDP unicast device discovery); also used by UnitreeDataCollector |
+| `retarget` | Whole-body resampling, GMR whole-body and dual-arm retargeting, SMPL poses, yaw anchoring, and H2 upper-body retargeting (arm and head joints) |
 | `hand` | Remaps five-finger motion capture data to dexterous-hand joint commands |
 | `robot` | DDS initialization, robot state subscription, control command thread, 505 publisher, and voice thread |
 | `eef` | End-effector controllers and end-effector state subscriptions |
-| `record` | Image streaming, image encoding and decoding, MCAP writing, and data collection |
+| `record` | Image streaming, image encoding and decoding, MCAP writing, data collection, and the Unitree-format collector |
 | `api` | HTTP API server (serves requests on its own threads, off the main loop) |
+| `manip` | Lowcmd arm control (250 Hz), arm gravity-compensation torque, and wrist forward kinematics |
+| `mobile` | Chassis, lift column, and waist pitch control |
+| `video` | H2D head stereo RTP/H.264 video reception, video service control, and unicast of the head stereo stream to VR using the image_server protocol |
 | `app` | Main program: 50 Hz main loop that connects the modules above |
 
 ## Build
@@ -50,16 +54,20 @@ cd build
 | `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none` | `none` | End-effector type |
 | `--control_mode` | `controller` / `hand` | `controller` | End-effector control method: VR controller or hand gesture |
 | `--name` | `_robot` / `_smpl_stable` / `_smpl_fast` / `_arm_loco` | `_arm_loco` | 505 control mode |
-| `--dataset_dir` | Directory path | `<project directory>/datasets` | Dataset root directory |
+| `--dataset_dir` | Absolute path | `<project directory>/datasets` | Dataset root directory |
 | `--task_name` | Non-empty string | `default_task` | Task name |
 | `--task_goal` | Non-empty string | `default_goal` | Task goal |
-| `--log_dir` | Directory path | `<project directory>/logs` | Log directory |
+| `--log_dir` | Absolute path | `<project directory>/logs` | Log directory |
 | `--log_level` | `info` / `debug` | `info` | Log level |
 | `--total` | Non-negative integer | `0` | Target number of episodes for the task; only returned by the `get_task` endpoint |
+| `--robot` | `wbc` / `g1d` / `h2d` | `wbc` | Teleoperation mode: whole-body teleoperation / G1D / H2D |
+| `--use-head` | / | Disabled | Make the head motors follow the operator's head movement (only effective for `h2d`). Without this option, the head motors remain at the zero position |
+| `--vr_net` | Network interface name | DDS network interface | Network interface used for VR device discovery |
+| `--stream_vr` | / | Disabled | Send the head stereo video stream to VR after connecting to VR |
 
 > Set the DDS network interface with the `WBC_NET_INTERFACE` environment variable. The default is `eth0`.
 
-> `--control_mode hand` only support `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none`.
+> `--control_mode hand` supports all end-effector types. For the `dex1` gripper, the distance between the thumb and index finger is mapped to the gripper opening.
 
 ### Button Reference
 
@@ -71,11 +79,22 @@ cd build
 | B | Right `secondaryButton` | Pause / resume pose output |
 | Left grip click | Rising edge + falling edge of left grip | Cycle teleoperation modes: `_arm_loco` → `_robot` → `_smpl_stable` → `_smpl_fast` → `_arm_loco` |
 
-| Joystick | Speed | Limit |
+In whole-body teleoperation mode:
+
+| Joystick | Function | Limit |
 |---|---|---|
 | Left stick, vertical | Forward / backward vx | 0.8 m/s |
 | Left stick, horizontal | Left / right strafe vy | 0.7 m/s |
 | Right stick, horizontal | Turn vyaw | 1.0 rad/s |
+
+In G1D/H2D teleoperation mode:
+
+| Joystick | Function | Limit |
+|---|---|---|
+| Left stick, vertical | Forward / backward vx | 0.2 m/s |
+| Left stick, horizontal | Turn vyaw | 0.6 rad/s |
+| Right stick, vertical | Lift column control | / |
+| Right stick, horizontal | Waist pitch motor control | / |
 
 ### HTTP API
 
@@ -143,8 +162,8 @@ Notes:
 | `--eef` | Command topic | Controller | Hand gesture | Data dimensions | Notes |
 |---|---|---|---|---|---|
 | `none` | None | — | — | 0 | No end-effector / dummy hand |
-| `dex1` | `rt/dex1/{left,right}/cmd` | Supported | Not supported | 2 | Externally routed gripper cables |
-| `dex1_internal` | `rt/hand_sdk` | Supported | Not supported | 2 | Internally routed gripper cables |
+| `dex1` | `rt/dex1/{left,right}/cmd` | Supported | Supported | 2 | Externally routed gripper cables |
+| `dex1_internal` | `rt/hand_sdk` | Supported | Supported | 2 | Internally routed gripper cables |
 | `dex3` | `rt/dex3/{left,right}/cmd` | Supported (proportional closure) | Supported (7 joint angles, rad) | 14 | |
 | `brainco` | `rt/brainco/{left,right}/cmd` | Supported | Supported (6 dimensions, 0 open, 1 closed) | 12 | |
 | `inspire_ftp` | `rt/inspire_hand/ctrl/{l,r}` | Supported | Supported (6 dimensions, 1 open, 0 closed) | 12 | |
@@ -161,7 +180,7 @@ Notes:
    mkdir build && cd build && cmake .. && make -j8
    ```
 
-2. Run the [image_server](https://github.com/libsxm-dev/image_server.git) and the main program according to the end-effector type and operation method.
+2. Run the [image_server](https://github.com/libsxm-dev/image_server.git) and the main program according to the end-effector type and operation method. In `image_server/config/camera.config`, set the `target` field to `127.0.0.1` so that the video stream is unicast to the data collection program.
 
    ```bash
    cd image_server/build

@@ -1060,6 +1060,10 @@ std::string Recorder::currentEpisodePath() const {
   return impl_->episode_path;
 }
 
+bool Recorder::latestImage(ImageId id, std::shared_ptr<const ImageFrame>& frame) const {
+  return impl_->image_receiver.latestShared(id, frame);
+}
+
 std::string Recorder::datasetDirectory() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   return impl_->task_dir.string();

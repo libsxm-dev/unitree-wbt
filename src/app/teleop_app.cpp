@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "api/api_server.h"
+#include "app/vr_stream_bridge.h"
 #include "common/logging.h"
 #include "common/math.h"
 #include "eef/hand_controller.h"
@@ -63,6 +64,7 @@
 #include "robot/robot_state.h"
 #include "robot/teleop_publisher.h"
 #include "robot/tts_worker.h"
+#include "video/vr_stream.h"
 #include "vr/vr_state.h"
 #include "vr/xr_server.h"
 
@@ -349,7 +351,7 @@ struct TeleopApp::Impl {
   void computeFrame();
   void publishFrame();
   void submitRecording(const Velocity& velocity);
-  void updateEndEffector(const vr::VrSnapshot& snapshot);
+  void updateEndEffector(const vr::VrSnapshot& snapshot, bool streaming);
   void updateHand(hand::HandRetargeter& retargeter, const vr::HandState& state,
                   hand::HandSide side);
 
@@ -370,12 +372,14 @@ struct TeleopApp::Impl {
   // 模块对象。析构时在 shutdown() 里按依赖顺序显式释放。
   std::unique_ptr<robot::RobotStateMonitor> robot_state;
   std::unique_ptr<eef::HandStateMonitor> hand_state;
+  eef::GripperValueTracker gripper_values;  // dex1 / dex1_internal 的夹爪值（逐侧保持最近一次有效值）
   std::unique_ptr<eef::HandController> hand_controller;
   std::unique_ptr<robot::TeleopPublisher> publisher;
   std::unique_ptr<robot::LocoCommandWorker> loco;
   std::unique_ptr<robot::TtsWorker> tts;
   std::unique_ptr<vr::XrServer> xr_server;
   std::unique_ptr<record::Recorder> recorder;
+  std::unique_ptr<video::VrStreamPusher> vr_pusher;  // 仅 --stream_vr
   std::unique_ptr<api::ApiServer> api_server;
 
   // HTTP 接口。
@@ -456,8 +460,8 @@ bool TeleopApp::Impl::start() {
 
   try {
     robot_state = std::make_unique<robot::RobotStateMonitor>();
-    hand_state = std::make_unique<eef::HandStateMonitor>(config.eef);
-    hand_controller = eef::createHandController(config.eef);
+    hand_state = std::make_unique<eef::HandStateMonitor>(config.eef, RobotType::Wbc);
+    hand_controller = eef::createHandController(config.eef, RobotType::Wbc);
     publisher = std::make_unique<robot::TeleopPublisher>();
 
     loco = std::make_unique<robot::LocoCommandWorker>();
@@ -471,10 +475,13 @@ bool TeleopApp::Impl::start() {
       WBC_LOG_WARN(kLogTag, "语音线程启动失败，本次运行没有语音提示");
     }
 
-    xr_server = std::make_unique<vr::XrServer>();
+    // 设备发现单播的网卡：--vr_net 指定时用它的，否则用 DDS 的网卡。
+    xr_server = std::make_unique<vr::XrServer>(
+        vr::kTcpPort, vr::kDiscoveryPort,
+        config.vr_net.empty() ? config.network_interface : config.vr_net);
     if (!xr_server->start()) {
       WBC_LOG_ERROR(kLogTag, "VR 服务启动失败（端口 TCP {} / UDP {} 可能被占用）", vr::kTcpPort,
-                             vr::kBroadcastPort);
+                             vr::kDiscoveryPort);
       return false;
     }
 
@@ -498,6 +505,26 @@ bool TeleopApp::Impl::start() {
         speak(kSpeechSaved);
       }
     });
+
+    // --stream_vr：头显连上遥操链路后，把 image_server 推来的头部双目 JPEG 原样单播给头显
+    // （image_server 的 UDP 协议，见 video/vr_stream.h）。头显被动监听，不需要发任何请求。
+    if (config.stream_vr) {
+      vr_pusher = std::make_unique<video::VrStreamPusher>(
+          [this, last = std::shared_ptr<const record::ImageFrame>{}](
+              std::vector<uint8_t>& jpeg) mutable {
+            std::shared_ptr<const record::ImageFrame> frame;
+            if (!recorder->latestImage(record::ImageId::HeadStereo, frame) || !frame ||
+                frame->data.empty() ||
+                (frame == last && frame->receive_time_ns == last->receive_time_ns)) {
+              return false;  // 没有新帧
+            }
+            last = frame;
+            return app::swapRedBlueJpeg(frame->data, jpeg);
+          });
+      if (!vr_pusher->start()) {
+        WBC_LOG_WARN(kLogTag, "VR 视频推流未启动");
+      }
+    }
 
     if (config.control_mode == ControlMode::Hand) {
       hand::HandKind kind = hand::HandKind::Dex3;
@@ -525,9 +552,14 @@ void TeleopApp::Impl::logStartupInfo() const {
                         "B 暂停/恢复姿态输出；左手 grip 单击切换遥操模式");
   WBC_LOG_INFO(kLogTag, "当前遥操模式 {}（frame {} 维），末端 {}，末端控制方式 {}", modeSuffix(mode),
                         modeFrameSize(mode), toString(config.eef), toString(config.control_mode));
-  WBC_LOG_INFO(kLogTag, "DDS 网卡 {}（域号 {}）；VR 端口 TCP {} / UDP 广播 {}；图像端口 UDP {}",
+  WBC_LOG_INFO(kLogTag, "DDS 网卡 {}（域号 {}）；VR 端口 TCP {} / UDP 单播发现 {}（网卡 {}）；图像端口 UDP {}",
                         config.network_interface, robot::kDdsDomain, vr::kTcpPort,
-                        vr::kBroadcastPort, record::ImageStreamReceiver::kDefaultPort);
+                        vr::kDiscoveryPort, config.vr_net.empty() ? config.network_interface : config.vr_net,
+                        record::ImageStreamReceiver::kDefaultPort);
+  if (config.stream_vr) {
+    WBC_LOG_INFO(kLogTag, "头部双目视频流将在头显连上后按 image_server 的 UDP 协议单播给头显（端口 {}）",
+                 video::VrStreamPusher::kDefaultPort);
+  }
   WBC_LOG_INFO(kLogTag, "数据集目录 {}，任务 {}（目标：{}），目标 episode 数 {}，采集帧率 {} Hz，"
                         "主循环 {} Hz",
                         config.dataset_dir, config.task_name, config.task_goal, config.total_episodes,
@@ -582,10 +614,6 @@ void TeleopApp::Impl::shutdown() {
   shut_down = true;
   shutting_down.store(true);
   stop_requested.store(true);
-
-  // 先停 HTTP 接口：下面的收尾会停止并释放各模块，不能再有请求进来；
-  // 正在等待主循环或运控线程的请求会立即放弃并返回 555。
-  stopApiServer();
 
   // 第一件事必须是清零速度：下面的保存与语音排空可能要等好几秒，
   // 这期间运控线程仍会以 50 Hz 按最后一次摇杆速度下发，机器人会继续走。
@@ -667,9 +695,18 @@ void TeleopApp::Impl::shutdown() {
     // 无论切换是否成功，末端都进入 801 运控定义的预设状态（与旧版 apply_fsm_preset(801) 一致）。
     if (hand_controller) {
       hand_controller->applyFsmPreset(robot::kFsmWalkRun);
-      WBC_LOG_INFO(kLogTag, "退出：末端已下发 801 预设（eef={}）", toString(config.eef));
+      if (eef::isGripperEef(config.eef)) {
+        WBC_LOG_INFO(kLogTag, "退出：夹爪没有预设，保持当前位置（eef={}）", toString(config.eef));
+      } else {
+        WBC_LOG_INFO(kLogTag, "退出：末端已下发 801 预设（eef={}）", toString(config.eef));
+      }
     }
   }
+
+  // 机器人的收尾（停止 505 发送流、切回 801、末端预设）之后再停 HTTP 接口：
+  // stop() 要等在途请求结束，卡住的连接最多拖 3 秒，不能让它挡在机器人收尾之前。
+  // 正在等待主循环或运控线程的请求会立即放弃并返回 555；此后的请求随接口一起关闭。
+  stopApiServer();
 
   if (recorder && recorder->isRecording()) {
     WBC_LOG_INFO(kLogTag, "退出时仍在录制，保存当前 episode");
@@ -696,6 +733,9 @@ void TeleopApp::Impl::shutdown() {
   if (loco) {
     loco->stop();
   }
+  if (vr_pusher) {
+    vr_pusher->stop();  // 先停推流：帧来源（Recorder 的图像接收）随后才释放
+  }
   if (xr_server) {
     xr_server->stop();
   }
@@ -720,6 +760,10 @@ void TeleopApp::Impl::shutdown() {
 void TeleopApp::Impl::step() {
   const vr::VrSnapshot snapshot = xr_server->snapshot();
   const bool streaming = xr_server->isStreaming();
+  if (vr_pusher) {
+    // 头显连上遥操链路后向它的 IP 推流，断开后停止。
+    vr_pusher->setTarget(xr_server->hasClient() ? xr_server->clientIp() : std::string());
+  }
   const std::optional<int> fsm = robot_state->fsmId();
   ++cycle_count;
 
@@ -778,7 +822,7 @@ void TeleopApp::Impl::enterTeleop() {
   frame_valid = false;
   compute_once_while_paused = false;
   publisher->stopStream();
-  hand_controller->applyFsmPreset(robot::kFsmTeleop);  // 张开
+  hand_controller->applyFsmPreset(robot::kFsmTeleop);  // 各末端的 505 预设（夹爪没有预设）
   WBC_LOG_INFO(kLogTag, "进入 505 遥操：重定向状态已重置，首帧偏航记为 0");
 }
 
@@ -792,7 +836,11 @@ void TeleopApp::Impl::leaveTeleop(int new_fsm) {
   if (new_fsm == robot::kFsmWalkRun || new_fsm == robot::kFsmWalkRun1) {
     hand_controller->applyFsmPreset(new_fsm);
   } else {
-    hand_controller->applyTriggers(1.0, 1.0);  // 闭合
+    if (eef::isGripperEef(config.eef)) {
+      hand_controller->applyGripperValues(0.0, 0.0, true, true);  // 夹爪：triggerValue 0（按到底）= 闭合
+    } else {
+      hand_controller->applyTriggers(1.0, 1.0);  // 闭合
+    }
   }
   WBC_LOG_INFO(kLogTag, "离开 505 遥操：已停止发送并清零速度");
 }
@@ -1428,7 +1476,7 @@ void TeleopApp::Impl::handleTeleop(const vr::VrSnapshot& snapshot, bool streamin
   if (pose_output_enabled && frame_valid && publisher->active() && recorder->isRecording()) {
     submitRecording(velocity);
   }
-  updateEndEffector(snapshot);
+  updateEndEffector(snapshot, streaming);
 }
 
 void TeleopApp::Impl::computeFrame() {
@@ -1517,7 +1565,14 @@ void TeleopApp::Impl::submitRecording(const Velocity& velocity) {
   recorder->submitFrame(name, action_frame);
 }
 
-void TeleopApp::Impl::updateEndEffector(const vr::VrSnapshot& snapshot) {
+void TeleopApp::Impl::updateEndEffector(const vr::VrSnapshot& snapshot, bool streaming) {
+  if (eef::isGripperEef(config.eef)) {
+    // dex1 / dex1_internal：夹爪按 xr_teleoperate 的控制律，由夹爪值连续控制。
+    gripper_values.update(snapshot, config.control_mode, streaming);
+    hand_controller->applyGripperValues(gripper_values.left(), gripper_values.right(),
+                                        gripper_values.leftReady(), gripper_values.rightReady());
+    return;
+  }
   if (config.control_mode == ControlMode::Controller) {
     hand_controller->applyTriggers(snapshot.left.trigger, snapshot.right.trigger);
     return;

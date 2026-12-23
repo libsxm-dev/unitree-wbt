@@ -2,8 +2,9 @@
 // XRoboToolkit PC 端服务：接收 Pico 头显发来的设备状态数据。
 //
 // 角色分工：头显是 TCP 客户端，主动连接本程序的 63901 端口；本程序另起一个
-// UDP 广播（29888 端口）向头显通告本机 IP，头显据此发现并连接本程序；
-// 广播在 start() 后立即发第一次，之后每 5 秒一次。
+// UDP 设备发现线程（29888 端口），向指定网卡所在网段的每个主机地址单播通告本机 IP，
+// 头显据此发现并连接本程序。头显的网卡驱动收不到广播，所以不用广播。
+// 单播在 start() 后立即开始、循环轮流发送；头显连接成功后停止。
 //
 // 报文格式（小端）：head(1) cmd(1) length(4) payload(length) timestamp(8) tail(1)
 //   头显 → PC：head = 0x3F；PC → 头显：head = 0xCF；tail 固定 0xA5。
@@ -20,7 +21,7 @@ namespace wbc::vr {
 
 // 协议常量。
 constexpr int kTcpPort = 63901;
-constexpr int kBroadcastPort = 29888;
+constexpr int kDiscoveryPort = 29888;
 constexpr uint8_t kClientHead = 0x3F;
 constexpr uint8_t kServerHead = 0xCF;
 constexpr uint8_t kTail = 0xA5;
@@ -46,7 +47,9 @@ bool parseDeviceStateJson(const std::string& payload, VrSnapshot& snapshot);
 class XrServer {
  public:
   // 端口参数仅用于测试；默认使用协议规定的 63901 / 29888。
-  explicit XrServer(int tcp_port = kTcpPort, int broadcast_port = kBroadcastPort);
+  // discovery_interface：设备发现单播使用的网卡名；为空时不做设备发现。
+  explicit XrServer(int tcp_port = kTcpPort, int discovery_port = kDiscoveryPort,
+                    std::string discovery_interface = {});
   ~XrServer();
   XrServer(const XrServer&) = delete;
   XrServer& operator=(const XrServer&) = delete;
@@ -63,6 +66,9 @@ class XrServer {
 
   // 是否正在收到设备状态数据（即头显已勾选 Send）。
   bool isStreaming() const;
+
+  // 当前头显连接的来源 IP；没有头显连接时为空。
+  std::string clientIp() const;
 
  private:
   struct Impl;

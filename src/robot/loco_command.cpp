@@ -254,7 +254,7 @@ bool LocoCommandWorker::start() {
     return false;
   }
   if (!isDdsInitialized()) {
-    WBC_LOG_ERROR(kLogTag, "DDS 未初始化，运控工作线程未启动（请先调用 initializeDds）");
+    WBC_LOG_ERROR(kLogTag, "DDS 未初始化，运控工作线程未启动");
     return false;
   }
 

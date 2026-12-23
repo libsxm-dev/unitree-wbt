@@ -13,9 +13,10 @@
 namespace wbc {
 namespace {
 
-constexpr std::array<const char*, 9> kAllowedArgs = {
+constexpr std::array<const char*, 14> kAllowedArgs = {
     "--eef", "--control_mode", "--name", "--dataset_dir",
-    "--task_name", "--task_goal", "--log_dir", "--log_level", "--total"};
+    "--task_name", "--task_goal", "--log_dir", "--log_level", "--total",
+    "--robot", "--use_waist", "--use-head", "--vr_net", "--stream_vr"};
 
 // 解析非负整数：只接受纯数字（允许前导零），取值不能超过 int 的最大值。
 bool parseNonNegativeInt(const std::string& text, int& out) {
@@ -73,6 +74,15 @@ const char* toString(ControlMode mode) {
 
 const char* toString(TeleopMode mode) { return modeSuffix(mode); }
 
+const char* toString(RobotType robot) {
+  switch (robot) {
+    case RobotType::Wbc: return "wbc";
+    case RobotType::G1D: return "g1d";
+    case RobotType::H2D: return "h2d";
+  }
+  return "unknown";
+}
+
 const char* modeSuffix(TeleopMode mode) {
   switch (mode) {
     case TeleopMode::ArmLoco: return "_arm_loco";
@@ -122,6 +132,8 @@ bool parseEefType(const std::string& text, EefType& eef) {
 
 bool supportsHandControl(EefType eef) {
   switch (eef) {
+    case EefType::Dex1:
+    case EefType::Dex1Internal:
     case EefType::Dex3:
     case EefType::Brainco:
     case EefType::InspireFtp:
@@ -174,7 +186,7 @@ AppConfig parseArgs(int argc, char** argv) {
     config.network_interface = iface;
   }
 
-  std::array<bool, 9> seen{};  // 记录每个参数是否已经出现过，用于拒绝重复参数
+  std::array<bool, 14> seen{};  // 记录每个参数是否已经出现过，用于拒绝重复参数
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -188,12 +200,25 @@ AppConfig parseArgs(int argc, char** argv) {
     if (arg_index < 0) {
       throw std::invalid_argument("不支持的参数: " + arg +
                                   "（仅支持 --eef --control_mode --name --dataset_dir "
-                                  "--task_name --task_goal --log_dir --log_level --total）");
+                                  "--task_name --task_goal --log_dir --log_level --total "
+                                  "--robot --use_waist --use-head --vr_net --stream_vr）");
     }
     if (seen[static_cast<size_t>(arg_index)]) {
       throw std::invalid_argument("参数重复: " + arg);
     }
     seen[static_cast<size_t>(arg_index)] = true;
+    if (arg == "--use_waist") {
+      config.use_waist = true;  // 不带取值的开关
+      continue;
+    }
+    if (arg == "--use-head") {
+      config.use_head = true;  // 不带取值的开关
+      continue;
+    }
+    if (arg == "--stream_vr") {
+      config.stream_vr = true;  // 不带取值的开关
+      continue;
+    }
     if (i + 1 >= argc) {
       throw std::invalid_argument("参数缺少取值: " + arg);
     }
@@ -254,14 +279,34 @@ AppConfig parseArgs(int argc, char** argv) {
         throw std::invalid_argument("--total 取值非法: " + value +
                                     "（须为 0 到 2147483647 之间的整数）");
       }
+    } else if (arg == "--robot") {
+      if (value == "wbc") {
+        config.robot = RobotType::Wbc;
+      } else if (value == "g1d") {
+        config.robot = RobotType::G1D;
+      } else if (value == "h2d") {
+        config.robot = RobotType::H2D;
+      } else {
+        throw std::invalid_argument("--robot 取值非法: " + value + "（可选 wbc | g1d | h2d）");
+      }
+    } else if (arg == "--vr_net") {
+      // 网卡名：只允许字母、数字、点、连字符和下划线（避免把 shell 特殊字符带进日志）。
+      const bool valid =
+          !value.empty() && value.size() <= 64 &&
+          value.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
+                                  "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == std::string::npos;
+      if (!valid) {
+        throw std::invalid_argument("--vr_net 取值非法: " + value + "（须为网卡名，例如 eth0、wlan0）");
+      }
+      config.vr_net = value;
     }
   }
 
   // 手势控制只对带手指的末端有效；没有末端时两种方式都可以启动。
   if (config.control_mode == ControlMode::Hand && !supportsHandControl(config.eef)) {
     throw std::invalid_argument(std::string("末端 ") + toString(config.eef) +
-                                " 不支持手势控制（--control_mode hand 仅支持 dex3 | brainco | "
-                                "inspire_ftp | inspire_dfx | none）");
+                                " 不支持手势控制（--control_mode hand 仅支持 dex1 | dex1_internal | "
+                                "dex3 | brainco | inspire_ftp | inspire_dfx | none）");
   }
   return config;
 }

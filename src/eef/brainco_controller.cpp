@@ -8,10 +8,9 @@
 //     遥操预设 {0,1,0,0,0,0}。
 //
 // 启动时会等待两侧的状态话题（各最多 1 秒）；超时则最多重启两次 brainco_hand.service。
-// 仍然不可用时只记 error 日志并照常下发指令，不抛异常、不无限等待。
+// 仍然不可用时只记 error 日志并照常下发指令。
 //
-// 重启命令是固定的（见 kRestartCommand），没有任何环境变量或配置文件可以改写它；
-// 单元测试通过 hand_controller_internal.h 里的工厂重载注入一个假的重启函数。
+// 重启命令是固定的（见 kRestartCommand）
 
 #include <algorithm>
 #include <array>
@@ -131,7 +130,7 @@ class BraincoController final : public detail::TriggerController {
     right_msg_.cmds().resize(kFingerNum);
 
     if (!waitForHandService(restart_service_)) {
-      WBC_LOG_ERROR(kLogTag, "BrainCo 手服务不可用（状态话题超时），仍按常规下发指令");
+      WBC_LOG_ERROR(kLogTag, "BrainCo 手服务不可用（状态话题超时），按常规下发指令");
     }
     // 等服务上线后再发初始化速度，避免重启期间把这条消息发丢。
     publishInitialSpeed();

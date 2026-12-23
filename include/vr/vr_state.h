@@ -2,8 +2,9 @@
 // VR 侧数据结构：XRoboToolkit 设备状态 JSON 中与遥操作相关的部分。
 //
 // 坐标系约定（来自 XRoboToolkit 客户端源码）：
-//   - Head / Controller / Hand：PICO 原生右手系，X 右、Y 上、-Z 前。
-//   - Body：客户端把 Z 取反后发送，为 Unity 左手系，X 右、Y 上、+Z 前。
+//   - Head / Controller / Hand / Body：PICO 原生右手系，X 右、Y 上、-Z 前。
+//     Body 在 SDK 插件层（原生右手系 → Unity 左手系）和客户端（TrackingData.cs）里各把 Z
+//     取反了一次，两次抵消，所以线上数据仍是原生右手系。
 
 #include <array>
 #include <cstdint>
@@ -95,6 +96,13 @@ struct ControllerState {
   Quat orientation;
 };
 
+// 头显位姿。
+struct HeadState {
+  bool present = false;  // 本帧 JSON 中是否包含有效的头显位姿
+  Vec3 position;
+  Quat orientation;
+};
+
 // 单手五指动捕状态。
 struct HandState {
   bool present = false;  // 本帧 JSON 中是否包含该手
@@ -116,6 +124,7 @@ struct BodyState {
 struct VrSnapshot {
   int64_t timestamp_ns = 0;  // XRoboToolkit 顶层 timeStampNs
   int input_device = 0;      // Input 字段：0 = 头显，1 = 手柄，2 = 手势
+  HeadState head;
   ControllerState left;
   ControllerState right;
   HandState left_hand;

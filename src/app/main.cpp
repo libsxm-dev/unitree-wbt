@@ -4,7 +4,8 @@
 //   1. 宽松预扫描 --log_dir / --log_level 并初始化日志（保证任何情况下都留下日志文件）；
 //   2. 严格解析命令行（parseArgs 失败时记 error 并以非 0 退出）；
 //   3. 注册 SIGINT / SIGTERM 处理函数（只置原子标志）并忽略 SIGPIPE；
-//   4. 启动 TeleopApp（同时在独立线程上启动 HTTP 接口）并运行 50 Hz 主循环；
+//   4. 按 --robot 选择主程序：wbc 用 TeleopApp（全身遥操作），g1d / h2d 用 MobileTeleopApp；
+//      两者同时在独立线程上启动 HTTP 接口并运行 50 Hz 主循环；
 //      信号到来后由监视线程调用 requestStop()；
 //   5. 主循环退出后调用 TeleopApp::shutdown() 做有序收尾（清零速度、停止 505 发送流、
 //      机器人处于 505 时切回 801、末端下发 801 预设、保存录制、停止各工作线程）；
@@ -26,6 +27,7 @@
 #include <string>
 #include <thread>
 
+#include "app/mobile_teleop_app.h"
 #include "app/teleop_app.h"
 #include "common/config.h"
 #include "common/logging.h"
@@ -62,7 +64,12 @@ void prescanLogOptions(int argc, char** argv, std::string& log_dir, std::string&
 
 // 启动与退出日志共用的配置摘要。
 std::string describeConfig(const wbc::AppConfig& config, const std::string& log_file) {
-  return "eef=" + std::string(wbc::toString(config.eef)) +
+  return "robot=" + std::string(wbc::toString(config.robot)) +
+         "，use_waist=" + (config.use_waist ? "true" : "false") +
+         "，use_head=" + (config.use_head ? "true" : "false") +
+         "，stream_vr=" + (config.stream_vr ? "true" : "false") +
+         "，vr_net=" + (config.vr_net.empty() ? config.network_interface : config.vr_net) +
+         "，eef=" + std::string(wbc::toString(config.eef)) +
          "，control_mode=" + wbc::toString(config.control_mode) +
          "，name=" + wbc::toString(config.teleop_mode) + "，dataset_dir=" + config.dataset_dir +
          "，task_name=" + config.task_name + "，total=" +
@@ -103,34 +110,54 @@ int main(int argc, char** argv) {
 
   const std::string summary = describeConfig(config, log_file);
   WBC_LOG_INFO(kLogTag, "启动：{}", summary);
+  if (config.robot == wbc::RobotType::Wbc && config.use_waist) {
+    WBC_LOG_WARN(kLogTag, "--use_waist 只对 g1d / h2d 有效，全身遥操作下忽略");
+  }
+  if (config.use_head && config.robot != wbc::RobotType::H2D) {
+    WBC_LOG_WARN(kLogTag, "--use-head 只对 h2d 有效，{} 模式没有头部电机，忽略", wbc::toString(config.robot));
+  }
 
   // 用堆分配并故意不析构（见文件头"退出方式"）；所有退出路径都走 finish()。
-  auto app = std::make_unique<wbc::app::TeleopApp>(config);
+  // 全身遥操作与 G1D / H2D 遥操作用同一套流程驱动，只是对象不同。
+  const bool whole_body = config.robot == wbc::RobotType::Wbc;
+  std::unique_ptr<wbc::app::TeleopApp> wbc_app;
+  std::unique_ptr<wbc::app::MobileTeleopApp> mobile_app;
+  if (whole_body) {
+    wbc_app = std::make_unique<wbc::app::TeleopApp>(config);
+  } else {
+    mobile_app = std::make_unique<wbc::app::MobileTeleopApp>(config);
+  }
+  const auto start = [&] { return whole_body ? wbc_app->start() : mobile_app->start(); };
+  const auto run = [&] { whole_body ? wbc_app->run() : mobile_app->run(); };
+  const auto request_stop = [&] { whole_body ? wbc_app->requestStop() : mobile_app->requestStop(); };
+  const auto request_abort = [&] { whole_body ? wbc_app->requestAbort() : mobile_app->requestAbort(); };
+  const auto shutdown = [&] { whole_body ? wbc_app->shutdown() : mobile_app->shutdown(); };
+
   int exit_code = kExitOk;
   std::thread signal_watcher;
-  if (!app->start()) {
+  if (!start()) {
     WBC_LOG_ERROR(kLogTag, "启动失败：{}", summary);
     exit_code = kExitStartFailed;
   } else {
     // 主循环运行在当前线程；监视线程把"收到信号"转成 requestStop()。
     // 监视线程在 shutdown() 之后才 join：收尾期间再按一次 Ctrl+C 会转成 requestAbort()，
     // 让运控状态轮询、episode 保存、语音排空这些等待立即结束。
-    signal_watcher = std::thread([&app] {
+    signal_watcher = std::thread([&] {
       while (g_signal_count.load() == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
       WBC_LOG_INFO(kLogTag, "收到退出信号，请求停止主循环");
-      app->requestStop();
+      request_stop();
       while (!g_shutdown_done.load() && g_signal_count.load() < 2) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
       if (!g_shutdown_done.load() && g_signal_count.load() >= 2) {
         WBC_LOG_WARN(kLogTag, "再次收到退出信号，强制结束收尾中的等待");
-        app->requestAbort();
+        request_abort();
       }
     });
     try {
-      app->run();
+      run();
     } catch (const std::exception& e) {
       WBC_LOG_ERROR(kLogTag, "主循环异常退出: {}", e.what());
       g_signal_count.fetch_add(1);
@@ -139,7 +166,7 @@ int main(int argc, char** argv) {
   }
 
   try {
-    app->shutdown();
+    shutdown();
   } catch (const std::exception& e) {
     WBC_LOG_ERROR(kLogTag, "收尾过程中出现异常: {}", e.what());
   }
@@ -149,6 +176,11 @@ int main(int argc, char** argv) {
     signal_watcher.join();
   }
   WBC_LOG_INFO(kLogTag, "退出：{}", summary);
-  app.release();  // 交出指针：进程直接结束，不运行任何析构
+  // 交出指针：进程直接结束，不运行任何析构
+  if (whole_body) {
+    wbc_app.release();
+  } else {
+    mobile_app.release();
+  }
   finish(exit_code);
 }

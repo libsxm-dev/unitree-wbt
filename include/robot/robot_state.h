@@ -2,10 +2,25 @@
 // 机器人状态订阅：运控状态、关节位置、里程计、电池电量。
 
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
 namespace wbc::robot {
+
+// rt/lowstate 的电机数量（hg LowState_ / LowCmd_ 固定 35 个槽位）。
+constexpr int kMotorCount = 35;
+
+// rt/lowstate 的一帧快照。只接受 CRC 校验通过的数据：
+// lowcmd 控制建立在这些数值上，损坏的状态帧必须丢弃。
+struct LowStateSnapshot {
+  int mode_machine = 0;
+  std::array<double, kMotorCount> q{};
+  std::array<double, kMotorCount> dq{};
+  std::array<uint32_t, kMotorCount> motor_state{};
+  std::chrono::steady_clock::time_point received_at{};
+};
 
 class RobotStateMonitor {
  public:
@@ -26,6 +41,9 @@ class RobotStateMonitor {
 
   // 电池电量百分比（rt/lf/bmsstate 的 soc，0~100）。尚未收到数据时返回 std::nullopt。
   std::optional<int> batteryLevel() const;
+
+  // 全部 35 个电机的最新状态（CRC 校验通过）。尚未收到有效数据时返回 false。
+  bool lowStateSnapshot(LowStateSnapshot& out) const;
 
  private:
   struct Impl;

@@ -9,19 +9,23 @@
 | `include/` | 各模块接口头文件 |
 | `src/` | VR通信、关节重映射等功能源码 |
 | `libs/` | 第三方依赖 |
+| `assets/` | 机器人模型 |
 
 模块划分：
 
 | 模块 | 功能 |
 |---|---|
 | `common` | 数学库、日志、配置与命令行解析 |
-| `vr` | XRoboToolkit PC 端服务 |
-| `retarget` | 全身重采样、GMR 全身与双臂重定向、SMPL 姿态、偏航锚定 |
+| `vr` | XRoboToolkit PC 端服务（TCP 数据链路与 UDP 单播设备发现），UnitreeDataCollector 同样使用 |
+| `retarget` | 全身重采样、GMR 全身与双臂重定向、SMPL 姿态、偏航锚定、H2 上肢重定向（手臂与头部关节） |
 | `hand` | 五指动捕 → 灵巧手关节指令的重映射 |
 | `robot` | DDS 初始化、机器人状态订阅、运控指令线程、505 发布器、语音线程 |
 | `eef` | 各末端控制器与末端状态订阅 |
-| `record` | 图像拉流、图像编解码、MCAP 写入、采集器 |
+| `record` | 图像拉流、图像编解码、MCAP 写入、采集器、unitree 格式采集器 |
 | `api` | HTTP 接口服务（独立线程响应请求，不占用主循环） |
+| `manip` | lowcmd 手臂控制（250 Hz）、手臂重力补偿力矩、腕部正运动学 |
+| `mobile` | 底盘、升降立柱与腰部俯仰控制 |
+| `video` | H2D 头部双目 RTP/H.264 视频流接收、视频服务开关，以及按 image_server 协议把头部双目视频流单播给 VR |
 | `app` | 主程序：50 Hz 主循环，串联以上各模块 |
 
 ## 构建
@@ -50,16 +54,20 @@ cd build
 | `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none` | `none` | 末端类型 |
 | `--control_mode` | `controller` / `hand` | `controller` | 末端控制方式：VR手柄控制或手势控制 |
 | `--name` | `_robot` / `_smpl_stable` / `_smpl_fast` / `_arm_loco` | `_arm_loco` | 505 运控控制模式 |
-| `--dataset_dir` | 目录路径 | `<工程目录>/datasets` | 数据集根目录 |
+| `--dataset_dir` | 绝对路径 | `<工程目录>/datasets` | 数据集根目录 |
 | `--task_name` | 非空字符串 | `default_task` | 任务名称 |
 | `--task_goal` | 非空字符串 | `default_goal` | 任务目标 |
-| `--log_dir` | 目录路径 | `<工程目录>/logs` | 日志目录 |
+| `--log_dir` | 绝对路径 | `<工程目录>/logs` | 日志目录 |
 | `--log_level` | `info` / `debug` | `info` | 日志级别 |
 | `--total` | 非负整数 | `0` | 任务的目标 episode 数量，仅用于 `get_task` 接口的返回值 |
+| `--robot` | `wbc` / `g1d` / `h2d` | `wbc` | 遥操模式：全身遥操作 / G1D / H2D |
+| `--use-head` | / | 关闭 | 头部电机跟随人的头部运动（仅 `h2d` 有效）。不加时头部电机保持在 0 位 |
+| `--vr_net` | 网卡名 | DDS 的网卡 | VR 设备发现使用的网卡 |
+| `--stream_vr` | / | 关闭 | 与 VR 连接后，把头部双目视频流推给 VR |
 
 > DDS 网卡通过环境变量 `WBC_NET_INTERFACE` 指定，默认 `eth0`。
 
-> `--control_mode hand` 仅支持 `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none`。
+> `--control_mode hand` 支持所有类型末端，其中`dex1`夹爪使用拇指和食指的间距作为夹爪距离映射。
 
 ### 按键说明
 
@@ -71,12 +79,20 @@ cd build
 | B | 右手 secondaryButton | 暂停 / 恢复姿态输出|
 | 左手 grip 单击 | 左手 grip 上升沿+下降沿 | 切换遥操模式：`_arm_loco` → `_robot` → `_smpl_stable` → `_smpl_fast` → `_arm_loco` |
 
-| 摇杆 | 速度 | 上限 |
+全身遥操作模式下：
+| 摇杆 | 功能 | 上限 |
 |---|---|---|
 | 左摇杆纵向 | 前进 / 后退 vx | 0.8 m/s |
 | 左摇杆横向 | 左右横移 vy | 0.7 m/s |
 | 右摇杆横向 | 转向 vyaw | 1.0 rad/s |
 
+G1D/H2D遥操作模式下：
+| 摇杆 | 功能 | 上限 |
+|---|---|---|
+| 左摇杆纵向 | 前进 / 后退 vx | 0.2 m/s |
+| 左摇杆横向 | 转向 vyaw | 0.6 rad/s |
+| 右摇杆纵向 | 立柱升降控制 | / |
+| 右摇杆横向 | 腰部俯仰电机控制 | / |
 ### HTTP 接口
 
 主程序启动后会在 `0.0.0.0:8085` 上提供 HTTP 接口。调用方与本设备处于同一局域网即可调用，例如 `http://192.168.123.164:8085/api/wbc/...`。完整说明见 [API.md](API.md)。
@@ -124,8 +140,8 @@ MCAP 文件包含的两个通道：
 | `--eef` | 指令话题 | 手柄 | 手势 | 数据维度 | 备注 |
 |---|---|---|---|---|---|
 | `none` | 无 | — | — | 0 | 无末端/假手 |
-| `dex1` | `rt/dex1/{left,right}/cmd` | 支持 | 不支持 | 2 | 外走线夹爪 |
-| `dex1_internal` | `rt/hand_sdk` | 支持 | 不支持 | 2 | 内走线夹爪 |
+| `dex1` | `rt/dex1/{left,right}/cmd` | 支持 | 支持 | 2 | 外走线夹爪 |
+| `dex1_internal` | `rt/hand_sdk` | 支持 | 支持 | 2 | 内走线夹爪 |
 | `dex3` | `rt/dex3/{left,right}/cmd` | 支持（按比例闭合） | 支持（7 关节角，rad） | 14 | |
 | `brainco` | `rt/brainco/{left,right}/cmd` | 支持 | 支持（6 维，0 张开、1 闭合） | 12 |  |
 | `inspire_ftp` | `rt/inspire_hand/ctrl/{l,r}` | 支持 | 支持（6 维，1 张开、0 闭合） | 12 | |
@@ -140,7 +156,7 @@ MCAP 文件包含的两个通道：
   mkdir build && cd build && cmake .. && make -j8
   ```
 
-  2.根据末端类型和操作方法，运行图像推流服务[image_server](https://github.com/libsxm-dev/image_server.git)与主程序。
+  2.根据末端类型和操作方法，运行图像推流服务[image_server](https://github.com/libsxm-dev/image_server.git)与主程序。其中，image_server/config/camera.config配置文件中，请将`target`字段填写为`127.0.0.1`，用于向数据采集程序单播视频流。
   ```bash
   cd image_server/build
   ./image_server

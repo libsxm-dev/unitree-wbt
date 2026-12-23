@@ -1,3 +1,3 @@
-// 职责：mcap 库的唯一实现单元（全工程只能有一个 MCAP_IMPLEMENTATION）。
+// 职责：mcap 库的唯一实现单元。
 #define MCAP_IMPLEMENTATION
 #include <mcap/writer.hpp>

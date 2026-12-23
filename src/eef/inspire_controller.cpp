@@ -6,12 +6,6 @@
 //   - 触发开合：张开 {1000,1000,1000,1000,1000,50}、闭合 {0,0,0,0,0,50}；
 //   - 运控预设：行走 {900,900,900,900,800,1000}、遥操 {1000,1000,1000,1000,1000,50}；
 //   - 手势重映射：6 维（1 张开、0 闭合），angle_set[i] = round(q × 1000)，限制在 [0, 1000]。
-//
-// inspire_dfx 与 inspire_ftp 完全一致（走 ftp 的话题和消息）：这是 wbc（mcap 数据集）
-// 场景下的用户约定，出处见调研简报 legacy-logic.md §6.2（引自
-// unitree_vla_train/deploy_client/include/eef_control.hpp:18,490,632-634）。
-// 普通机器人用法中 inspire_dfx 是另一套单话题 12 路协议（rt/inspire/cmd|state），
-// 本工程不实现；如需支持要另开分支并重新确认数据集的数值含义。
 
 #include <algorithm>
 #include <array>

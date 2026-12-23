@@ -111,13 +111,41 @@ std::unique_ptr<HandController> makeEmptyController() {
 
 }  // namespace
 
-std::unique_ptr<HandController> createHandController(EefType eef) {
+bool isGripperEef(EefType eef) {
+  return eef == EefType::Dex1 || eef == EefType::Dex1Internal;
+}
+
+void GripperValueTracker::update(const vr::VrSnapshot& snapshot, ControlMode mode, bool streaming) {
+  const auto set = [this, streaming](size_t side, bool valid, double value) {
+    if (valid && std::isfinite(value)) {
+      value_[side] = value;
+      ever_valid_[side] = true;
+    }
+    ready_[side] = streaming && ever_valid_[side];
+  };
+  if (mode == ControlMode::Controller) {
+    // XRoboToolkit 的 triggerValue：10 = 未按，0 = 按到底。本工程收到的是 trigger（0 = 未按，1 = 按到底）。
+    set(0, snapshot.left.present, 10.0 * (1.0 - snapshot.left.trigger));
+    set(1, snapshot.right.present, 10.0 * (1.0 - snapshot.right.trigger));
+    return;
+  }
+  // 手势：拇指、食指指尖的距离（m → cm）。
+  const auto distance = [](const vr::HandState& hand) {
+    const Vec3 d = hand.positions[vr::kThumbTip] - hand.positions[vr::kIndexTip];
+    return std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z) * 100.0;
+  };
+  set(0, snapshot.left_hand.present && snapshot.left_hand.active, distance(snapshot.left_hand));
+  set(1, snapshot.right_hand.present && snapshot.right_hand.active, distance(snapshot.right_hand));
+}
+
+std::unique_ptr<HandController> createHandController(
+    EefType eef, RobotType robot, std::function<void(double, double, bool, bool)> lowcmd_sink) {
   if (eef == EefType::None) {
     return makeEmptyController();
   }
   // SDK 在 ChannelFactory 初始化之前创建通道会直接崩溃，这里提前拦下。
   if (!wbc::robot::isDdsInitialized()) {
-    WBC_LOG_ERROR(kLogTag, "DDS 未初始化，{} 末端控制器退化为空实现（请先调用 initializeDds）",
+    WBC_LOG_ERROR(kLogTag, "DDS 未初始化，{} 末端控制器退化为空实现",
                       toString(eef));
     return makeEmptyController();
   }
@@ -126,10 +154,10 @@ std::unique_ptr<HandController> createHandController(EefType eef) {
   try {
     switch (eef) {
       case EefType::Dex1:
-        controller = detail::makeDex1Controller();
+        controller = detail::makeDex1Controller(robot, std::move(lowcmd_sink));
         break;
       case EefType::Dex1Internal:
-        controller = detail::makeDex1InternalController();
+        controller = detail::makeDex1InternalController(robot, std::move(lowcmd_sink));
         break;
       case EefType::Dex3:
         controller = detail::makeDex3Controller();
@@ -156,7 +184,12 @@ std::unique_ptr<HandController> createHandController(EefType eef) {
     WBC_LOG_WARN(kLogTag, "未知的末端类型，退化为空实现");
     return makeEmptyController();
   }
-  WBC_LOG_INFO(kLogTag, "已创建末端控制器: {}", toString(eef));
+  const char* channel = "";
+  if (isGripperEef(eef)) {
+    channel = robot == RobotType::Wbc ? "rt/hand_sdk"
+                                       : (eef == EefType::Dex1 ? "rt/dex1/{left,right}/cmd" : "lowcmd");
+  }
+  WBC_LOG_INFO(kLogTag, "已创建末端控制器: {}（{}）", toString(eef), channel);
   return controller;
 }
 

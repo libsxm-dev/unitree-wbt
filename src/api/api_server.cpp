@@ -159,6 +159,12 @@ struct ApiServer::Impl {
     server.Post(kRouteSwitchFsm,
                 [this](const httplib::Request& request, httplib::Response& response) {
                   try {
+                    // 先判断接口是否可用：G1D / H2D 没有运控，不注册这个处理函数，
+                    // 此时无论请求体是什么都返回"接口不可用"。
+                    if (!handlers.switch_fsm) {
+                      setFail(response, "switch_fsm 接口不可用");
+                      return;
+                    }
                     json body;
                     try {
                       body = json::parse(request.body);
@@ -187,10 +193,6 @@ struct ApiServer::Impl {
                         return;
                       }
                       target = static_cast<int>(value);
-                    }
-                    if (!handlers.switch_fsm) {
-                      setFail(response, "switch_fsm 接口不可用");
-                      return;
                     }
                     const FsmResult result = handlers.switch_fsm(target);
                     if (!result.ok) {

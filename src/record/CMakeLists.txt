@@ -6,6 +6,7 @@ add_library(wbc_record STATIC
   image_codec.cpp
   mcap_writer.cpp
   mcap_impl.cpp
-  recorder.cpp)
+  recorder.cpp
+  unitree_recorder.cpp)
 # 末端状态订阅（HandStateMonitor）由 eef 模块提供。
 target_link_libraries(wbc_record PUBLIC wbc_options wbc_thirdparty wbc_common wbc_robot wbc_eef)

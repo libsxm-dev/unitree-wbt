@@ -1,11 +1,13 @@
-// XRoboToolkit PC 端服务实现：设备状态 JSON 解析、TCP 接收与 UDP 广播。
+// XRoboToolkit PC 端服务实现：设备状态 JSON 解析、TCP 接收与 UDP 单播设备发现。
 //
 // 角色分工：头显是 TCP 客户端，主动连入本程序的 tcp_port；本程序另起一个 UDP
-// 广播线程，向各网卡广播地址的 broadcast_port 通告本机 IP，供头显发现。
+// 设备发现线程，向 discovery_port_ 网卡所在网段的每个主机地址轮流单播本机 IP，供头显发现。
+// 头显的网卡驱动收不到广播，所以不用广播；连接成功后停止单播。
 //
 // 线程模型：
 //   - 网络线程：poll 同时监听监听套接字与当前头显连接；新连接到来时先关闭旧连接。
-//   - 广播线程：启动后立即枚举一次本机非回环 IPv4 网卡并发送通告报文，之后每 5 秒一次。
+//   - 设备发现线程：启动后立即开始向网段内各地址轮流单播，约 1 秒一轮；头显连接后停止，
+//     断开一段时间后恢复。
 //   - 快照由互斥量保护，snapshot() / isStreaming() 可在任意线程调用。
 
 #include "vr/xr_server.h"
@@ -19,6 +21,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -67,7 +70,17 @@ constexpr int kPollTimeoutMs = 100;
 
 // 未完成的报文等待超过该时间仍无后续数据，判定为误同步并逐字节重同步。
 constexpr auto kPartialPacketTimeout = std::chrono::milliseconds(200);
-constexpr auto kBroadcastInterval = std::chrono::seconds(5);
+// 设备发现：一轮单播约 1 秒（/24 网段约 254 个地址），单个地址之间至少间隔 0.5 ms、最多 4 ms。
+constexpr auto kDiscoverySweepPeriod = std::chrono::microseconds(1'000'000);
+constexpr int64_t kDiscoveryMinIntervalUs = 500;
+constexpr int64_t kDiscoveryMaxIntervalUs = 4000;
+// 头显连接期间检查"是否已断开"的间隔；头显断开后等这么久才恢复单播（短暂掉线重连期间不打扰）。
+constexpr auto kDiscoveryPollInterval = std::chrono::milliseconds(100);
+constexpr auto kDiscoveryResumeDelay = std::chrono::seconds(10);
+// 网卡不存在或没有 IPv4 时重试的间隔。
+constexpr auto kDiscoveryRetryInterval = std::chrono::seconds(5);
+// 子网主机数上限（/16）：更大的网段不扫，避免向网络里灌入海量报文。
+constexpr uint32_t kDiscoveryMaxHosts = 65534;
 constexpr auto kParseFailureLogInterval = std::chrono::seconds(1);
 
 // ---------------------------------------------------------------------------
@@ -282,6 +295,9 @@ void fillSnapshot(const json& inner, VrSnapshot& snapshot) {
   readInteger(inner, "Input", input);
   snapshot.input_device = static_cast<int>(input);
 
+  if (const json* head = findObject(inner, "Head")) {
+    snapshot.head.present = parsePose(*head, "pose", snapshot.head.position, snapshot.head.orientation);
+  }
   if (const json* controller = findObject(inner, "Controller")) {
     parseController(*controller, "left", snapshot.left);
     parseController(*controller, "right", snapshot.right);
@@ -298,13 +314,8 @@ void fillSnapshot(const json& inner, VrSnapshot& snapshot) {
 }
 
 // ---------------------------------------------------------------------------
-// UDP 广播
+// UDP 单播设备发现
 // ---------------------------------------------------------------------------
-
-struct BroadcastTarget {
-  std::string ip;        // 本机 IP，作为负载
-  std::string broadcast; // 目的广播地址
-};
 
 std::string ipv4ToString(const in_addr& address) {
   char text[INET_ADDRSTRLEN] = {};
@@ -314,46 +325,59 @@ std::string ipv4ToString(const in_addr& address) {
   return text;
 }
 
-// 枚举本机所有已启用的非回环 IPv4 网卡及其广播地址。
-std::vector<BroadcastTarget> localBroadcastTargets() {
-  std::vector<BroadcastTarget> targets;
+// 网卡上的 IPv4 子网（地址与掩码都是主机序）。
+struct Subnet {
+  uint32_t address = 0;
+  uint32_t mask = 0;
+  uint32_t peer = 0;  // 点对点链路的对端地址（不是点对点时为 0）
+};
+
+// 读取指定网卡的 IPv4 地址与子网掩码（要求网卡 UP、非回环、掩码是连续的）。
+// 网卡不存在、没有 IPv4 或掩码不合法时返回 false。
+bool interfaceSubnet(const std::string& name, Subnet& out) {
   ifaddrs* interfaces = nullptr;
   if (::getifaddrs(&interfaces) != 0) {
-    return targets;
+    return false;
   }
+  bool found = false;
   for (const ifaddrs* it = interfaces; it != nullptr; it = it->ifa_next) {
-    if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) {
+    if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET || it->ifa_name == nullptr ||
+        name != it->ifa_name) {
       continue;
     }
     if ((it->ifa_flags & IFF_UP) == 0 || (it->ifa_flags & IFF_LOOPBACK) != 0) {
       continue;
     }
-    const auto* address = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
-    const uint32_t ip = ntohl(address->sin_addr.s_addr);
-    if ((ip >> 24) == 127) {
+    if (it->ifa_netmask == nullptr || it->ifa_netmask->sa_family != AF_INET) {
       continue;
     }
-
-    uint32_t broadcast = 0;
-    if (it->ifa_broadaddr != nullptr && it->ifa_broadaddr->sa_family == AF_INET) {
-      broadcast = ntohl(reinterpret_cast<const sockaddr_in*>(it->ifa_broadaddr)->sin_addr.s_addr);
-    } else if (it->ifa_netmask != nullptr && it->ifa_netmask->sa_family == AF_INET) {
-      const auto* netmask = reinterpret_cast<const sockaddr_in*>(it->ifa_netmask);
-      const uint32_t mask = ntohl(netmask->sin_addr.s_addr);
-      broadcast = ip | ~mask;
-    } else {
-      continue;  // 点对点链路没有广播地址
+    const uint32_t mask = ntohl(reinterpret_cast<const sockaddr_in*>(it->ifa_netmask)->sin_addr.s_addr);
+    const uint32_t inverted = ~mask;
+    // 连续的掩码：取反后加 1 是 2 的幂（inverted + 1 与 inverted 按位与为 0）。
+    if (mask == 0 || ((inverted + 1) & inverted) != 0) {
+      continue;
     }
-
-    BroadcastTarget target;
-    target.ip = ipv4ToString(address->sin_addr);
-    target.broadcast = ipv4ToString(in_addr{htonl(broadcast)});
-    if (!target.ip.empty() && !target.broadcast.empty()) {
-      targets.push_back(std::move(target));
+    out.address = ntohl(reinterpret_cast<const sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr);
+    out.mask = mask;
+    if ((it->ifa_flags & IFF_POINTOPOINT) != 0 && it->ifa_dstaddr != nullptr &&
+        it->ifa_dstaddr->sa_family == AF_INET) {
+      out.peer = ntohl(reinterpret_cast<const sockaddr_in*>(it->ifa_dstaddr)->sin_addr.s_addr);
     }
+    found = true;
+    break;
   }
   ::freeifaddrs(interfaces);
-  return targets;
+  return found;
+}
+
+// 掩码对应的前缀长度。
+int prefixLength(uint32_t mask) {
+  int bits = 0;
+  while ((mask & 0x80000000u) != 0) {
+    ++bits;
+    mask <<= 1;
+  }
+  return bits;
 }
 
 }  // namespace
@@ -422,7 +446,10 @@ bool parseDeviceStateJson(const std::string& payload, VrSnapshot& snapshot) {
 // ---------------------------------------------------------------------------
 
 struct XrServer::Impl {
-  Impl(int tcp_port, int broadcast_port) : tcp_port_(tcp_port), broadcast_port_(broadcast_port) {}
+  Impl(int tcp_port, int discovery_port, std::string discovery_interface)
+      : tcp_port_(tcp_port),
+        discovery_port_(discovery_port),
+        discovery_interface_(std::move(discovery_interface)) {}
 
   ~Impl() { stop(); }
 
@@ -432,9 +459,10 @@ struct XrServer::Impl {
   VrSnapshot snapshot() const;
   bool hasClient() const;
   bool isStreaming() const;
+  std::string clientIp() const;
 
   void networkLoop();
-  void broadcastLoop();
+  void discoveryLoop();
 
   void acceptClient(std::vector<uint8_t>& buffer);
   bool receiveFromClient(int fd, std::vector<uint8_t>& chunk, std::vector<uint8_t>& buffer);
@@ -450,16 +478,17 @@ struct XrServer::Impl {
   void stopThreads();
 
   const int tcp_port_;
-  const int broadcast_port_;
+  const int discovery_port_;
+  const std::string discovery_interface_;
 
   // 串行化 start() / stop()。
   std::mutex lifecycle_mutex_;
   bool started_ = false;
   std::atomic<bool> running_{false};
 
-  // 广播线程的等待条件：stop() 时立即唤醒。
-  std::mutex broadcast_mutex_;
-  std::condition_variable broadcast_cv_;
+  // 设备发现线程的等待条件：stop() 时立即唤醒。
+  std::mutex discovery_mutex_;
+  std::condition_variable discovery_cv_;
 
   // 保护套接字描述符：网络线程负责关闭，stop() 只对其 shutdown。
   std::mutex fd_mutex_;
@@ -467,7 +496,7 @@ struct XrServer::Impl {
   int client_fd_ = -1;
 
   std::thread network_thread_;
-  std::thread broadcast_thread_;
+  std::thread discovery_thread_;
   std::atomic<bool> client_connected_{false};
 
   // 以下由 state_mutex_ 保护。
@@ -476,6 +505,7 @@ struct XrServer::Impl {
   bool has_state_ = false;
   SteadyClock::time_point last_state_time_{};
   std::string device_sn_;
+  std::string client_ip_;
 
   // 仅网络线程使用。
   RateLimiter parse_failure_log_{kParseFailureLogInterval};
@@ -490,8 +520,8 @@ bool XrServer::Impl::start() {
     WBC_LOG_WARN(kLogTag, "VR 服务已在运行，忽略重复启动");
     return false;
   }
-  if (tcp_port_ <= 0 || tcp_port_ > 65535 || broadcast_port_ <= 0 || broadcast_port_ > 65535) {
-    WBC_LOG_ERROR(kLogTag, "端口号非法: TCP {} / UDP {}", tcp_port_, broadcast_port_);
+  if (tcp_port_ <= 0 || tcp_port_ > 65535 || discovery_port_ <= 0 || discovery_port_ > 65535) {
+    WBC_LOG_ERROR(kLogTag, "端口号非法: TCP {} / UDP {}", tcp_port_, discovery_port_);
     return false;
   }
 
@@ -521,7 +551,7 @@ bool XrServer::Impl::start() {
   running_.store(true);
   try {
     network_thread_ = std::thread(&Impl::networkLoop, this);
-    broadcast_thread_ = std::thread(&Impl::broadcastLoop, this);
+    discovery_thread_ = std::thread(&Impl::discoveryLoop, this);
   } catch (const std::system_error& e) {
     WBC_LOG_ERROR(kLogTag, "启动线程失败: {}", e.what());
     stopThreads();
@@ -530,7 +560,9 @@ bool XrServer::Impl::start() {
   }
 
   started_ = true;
-  WBC_LOG_INFO(kLogTag, "VR 服务已启动: TCP 0.0.0.0:{}，UDP 广播端口 {}", tcp_port_, broadcast_port_);
+  WBC_LOG_INFO(kLogTag, "VR 服务已启动: TCP 0.0.0.0:{}，UDP 设备发现端口 {}，发现网卡 {}",
+               tcp_port_, discovery_port_,
+               discovery_interface_.empty() ? "（未指定，不做设备发现）" : discovery_interface_);
   return true;
 }
 
@@ -547,12 +579,12 @@ void XrServer::Impl::stop() {
 // 通知各线程退出并等待它们结束。调用者需持有 lifecycle_mutex_，线程本身不会获取该锁。
 void XrServer::Impl::stopThreads() {
   {
-    // 必须在持有 broadcast_mutex_ 的情况下改标志，否则通知可能落在广播线程
-    // "检查谓词"与"进入等待"之间而丢失，停止时最多多睡满一个广播周期（5 秒）。
-    std::lock_guard<std::mutex> lock(broadcast_mutex_);
+    // 必须在持有 discovery_mutex_ 的情况下改标志，否则通知可能落在设备发现线程
+    // "检查谓词"与"进入等待"之间而丢失，停止时最多多睡满一个等待周期。
+    std::lock_guard<std::mutex> lock(discovery_mutex_);
     running_.store(false);
   }
-  broadcast_cv_.notify_all();
+  discovery_cv_.notify_all();
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     if (listen_fd_ >= 0) {
@@ -565,8 +597,8 @@ void XrServer::Impl::stopThreads() {
   if (network_thread_.joinable()) {
     network_thread_.join();
   }
-  if (broadcast_thread_.joinable()) {
-    broadcast_thread_.join();
+  if (discovery_thread_.joinable()) {
+    discovery_thread_.join();
   }
 }
 
@@ -576,6 +608,13 @@ VrSnapshot XrServer::Impl::snapshot() const {
 }
 
 bool XrServer::Impl::hasClient() const { return client_connected_.load(); }
+
+std::string XrServer::Impl::clientIp() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return client_ip_;
+}
+
+
 
 bool XrServer::Impl::isStreaming() const {
   std::lock_guard<std::mutex> lock(state_mutex_);
@@ -603,6 +642,10 @@ void XrServer::Impl::closeClient(const char* reason) {
   }
   ::shutdown(fd, SHUT_RDWR);
   ::close(fd);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    client_ip_.clear();
+  }
   client_connected_.store(false);
   WBC_LOG_INFO(kLogTag, "头显连接已关闭（{}）", reason);
 }
@@ -679,6 +722,15 @@ void XrServer::Impl::acceptClient(std::vector<uint8_t>& buffer) {
   }
   int enable = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+  // TCP 保活：头显断网时收不到 FIN / RST，没有保活的话连接会一直"保持"，设备发现也就一直停着。
+  // 约 11 秒（5 + 2 × 3）收不到对端的保活应答后 recv 报错，连接关闭，设备发现随后恢复。
+  ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable));
+  int keep_idle = 5;
+  int keep_interval = 2;
+  int keep_count = 3;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_interval, sizeof(keep_interval));
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_count, sizeof(keep_count));
 
   int old_fd = -1;
   {
@@ -693,14 +745,14 @@ void XrServer::Impl::acceptClient(std::vector<uint8_t>& buffer) {
   }
   buffer.clear();
   has_partial_ = false;
+  char peer_text[INET_ADDRSTRLEN] = {};
+  ::inet_ntop(AF_INET, &peer.sin_addr, peer_text, sizeof(peer_text));
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     device_sn_.clear();
+    client_ip_ = peer_text;
   }
   client_connected_.store(true);
-
-  char peer_text[INET_ADDRSTRLEN] = {};
-  ::inet_ntop(AF_INET, &peer.sin_addr, peer_text, sizeof(peer_text));
   WBC_LOG_INFO(kLogTag, "头显已连接: {}:{}", peer_text, ntohs(peer.sin_port));
 }
 
@@ -863,62 +915,187 @@ void XrServer::Impl::handleDeviceState(const std::string& payload) {
   }
 }
 
-void XrServer::Impl::broadcastLoop() {
-  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+void XrServer::Impl::discoveryLoop() {
+  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
   if (fd < 0) {
-    WBC_LOG_ERROR(kLogTag, "创建 UDP 广播套接字失败: {}", std::strerror(errno));
+    WBC_LOG_ERROR(kLogTag, "创建设备发现 UDP 套接字失败: {}", std::strerror(errno));
     return;
   }
-  int enable = 1;
-  ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enable, sizeof(enable));
 
-  bool first_round = true;
-  std::set<std::string> failed_targets;
-  // start() 后立即发第一次广播（头显不必等 5 秒才能发现本机），之后每 5 秒发一次。
-  while (true) {
-    if (!running_.load()) {
-      break;
+  // 等待一段时间；返回 true 表示服务已停止。
+  const auto wait = [this](std::chrono::microseconds duration) {
+    std::unique_lock<std::mutex> lock(discovery_mutex_);
+    return discovery_cv_.wait_for(lock, duration, [this] { return !running_.load(); });
+  };
+
+  if (discovery_interface_.empty()) {
+    WBC_LOG_WARN(kLogTag, "没有指定设备发现网卡，不发送设备发现单播");
+    while (!wait(std::chrono::microseconds(kDiscoveryRetryInterval))) {
+    }
+    ::close(fd);
+    return;
+  }
+
+  bool sweeping = false;            // 是否已开始单播（头显连接后据此记一次"停止单播"）
+  bool was_connected = false;       // 上一轮检查时是否有头显连接
+  bool resume_pending = false;      // 头显断开后重新开始单播时记一条日志
+  bool logged_unavailable = false;  // 网卡不可用是否已记过日志
+  bool logged_too_large = false;    // 网段过大是否已记过日志
+  bool logged_bind_failure = false;
+  std::string bound_ip;             // 套接字已绑定的本机 IP（空表示未绑定）
+  std::string last_subnet_ip;       // 上一次通告的子网（用于日志）
+  SteadyClock::time_point disconnected_since{};
+  uint64_t sweep_count = 0;
+
+  while (running_.load()) {
+    if (client_connected_.load()) {
+      if (sweeping) {
+        sweeping = false;
+        WBC_LOG_INFO(kLogTag, "头显已连接，停止设备发现单播");
+      }
+      was_connected = true;
+      disconnected_since = SteadyClock::time_point{};
+      if (wait(std::chrono::microseconds(kDiscoveryPollInterval))) {
+        break;
+      }
+      continue;
+    }
+    if (was_connected && !sweeping) {
+      // 头显断开：等 kDiscoveryResumeDelay 再恢复单播（头显短暂掉线会自己重连，不需要重新发现）。
+      const SteadyClock::time_point now = SteadyClock::now();
+      if (disconnected_since == SteadyClock::time_point{}) {
+        disconnected_since = now;
+      }
+      const auto remaining = kDiscoveryResumeDelay - (now - disconnected_since);
+      if (remaining > std::chrono::steady_clock::duration::zero()) {
+        if (wait(std::chrono::duration_cast<std::chrono::microseconds>(remaining))) {
+          break;
+        }
+        continue;
+      }
+      was_connected = false;
+      resume_pending = true;
     }
 
-    const std::vector<BroadcastTarget> targets = localBroadcastTargets();
-    for (const BroadcastTarget& target : targets) {
-      const std::vector<uint8_t> packet = buildPacket(kServerHead, kCmdTcpIp, target.ip);
-      sockaddr_in destination{};
-      destination.sin_family = AF_INET;
-      destination.sin_port = htons(static_cast<uint16_t>(broadcast_port_));
-      ::inet_pton(AF_INET, target.broadcast.c_str(), &destination.sin_addr);
-      const ssize_t sent = ::sendto(fd, packet.data(), packet.size(), 0,
-                                    reinterpret_cast<sockaddr*>(&destination),
-                                    sizeof(destination));
-      if (sent < 0) {
-        // 同一目标只在首次失败时记 warn，避免每 5 秒刷屏。
-        if (failed_targets.insert(target.broadcast).second) {
-          WBC_LOG_WARN(kLogTag, "向 {} 广播本机 IP {} 失败: {}", target.broadcast, target.ip,
-                                std::strerror(errno));
-        } else {
-          WBC_LOG_DEBUG(kLogTag, "向 {} 广播失败: {}", target.broadcast, std::strerror(errno));
-        }
-      } else {
-        failed_targets.erase(target.broadcast);
-        WBC_LOG_DEBUG(kLogTag, "向 {} 广播本机 IP {}", target.broadcast, target.ip);
+    Subnet subnet;
+    if (!interfaceSubnet(discovery_interface_, subnet)) {
+      if (!logged_unavailable) {
+        logged_unavailable = true;
+        WBC_LOG_WARN(kLogTag, "网卡 {} 不可用（不存在、未启用或没有 IPv4），设备发现暂停，{} 秒后重试",
+                     discovery_interface_, kDiscoveryRetryInterval.count());
+      }
+      if (wait(std::chrono::microseconds(kDiscoveryRetryInterval))) {
+        break;
+      }
+      continue;
+    }
+    logged_unavailable = false;
+
+    const std::string own_ip = ipv4ToString(in_addr{htonl(subnet.address)});
+    const uint32_t network = subnet.address & subnet.mask;
+    const uint32_t broadcast = network | ~subnet.mask;
+    // 主机地址范围：去掉网络地址与广播地址；/31（点对点）两个地址都是主机。
+    const bool point_to_point = prefixLength(subnet.mask) >= 31;
+    uint32_t first_host = point_to_point ? network : network + 1;
+    uint32_t last_host = point_to_point ? broadcast : broadcast - 1;
+    uint32_t host_count = first_host <= last_host ? last_host - first_host + 1 : 0;
+    bool own_in_range = subnet.address >= first_host && subnet.address <= last_host;
+    if (point_to_point && subnet.peer != 0 && subnet.peer != subnet.address) {
+      // /32 点对点链路：对端地址只能来自网卡的 ifa_dstaddr。
+      first_host = subnet.peer;
+      last_host = subnet.peer;
+      host_count = 1;
+      own_in_range = false;
+    }
+    // 实际发送的目标数：主机地址里去掉本机自己。
+    const uint32_t target_count = host_count - (own_in_range ? 1 : 0);
+    if (host_count > kDiscoveryMaxHosts) {
+      if (!logged_too_large) {
+        logged_too_large = true;
+        WBC_LOG_ERROR(kLogTag, "网卡 {} 的网段是 /{}（{} 个地址），超过设备发现上限 {}，不发送单播",
+                      discovery_interface_, prefixLength(subnet.mask), host_count, kDiscoveryMaxHosts);
+      }
+      if (wait(std::chrono::microseconds(kDiscoveryRetryInterval))) {
+        break;
+      }
+      continue;
+    }
+    logged_too_large = false;
+
+    // 绑定到发现网卡自己的 IP：报文从该网卡发出，源地址就是通告的 IP。
+    if (bound_ip != own_ip) {
+      sockaddr_in local{};
+      local.sin_family = AF_INET;
+      local.sin_port = htons(0);
+      local.sin_addr.s_addr = htonl(subnet.address);
+      if (::bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0) {
+        bound_ip = own_ip;
+      } else if (!logged_bind_failure) {
+        logged_bind_failure = true;
+        WBC_LOG_WARN(kLogTag, "设备发现套接字绑定 {} 失败: {}（改为不绑定，由系统选择出口网卡）",
+                     own_ip, std::strerror(errno));
       }
     }
-    if (first_round) {
-      first_round = false;
-      WBC_LOG_INFO(kLogTag, "UDP 广播已发出，共 {} 个网卡", targets.size());
+
+    const std::vector<uint8_t> packet = buildPacket(kServerHead, kCmdTcpIp, own_ip);
+    if (last_subnet_ip != own_ip) {
+      last_subnet_ip = own_ip;
+      WBC_LOG_INFO(kLogTag, "设备发现：向网卡 {}（{}/{}）网段的 {} 个地址轮流单播本机 IP，UDP 端口 {}",
+                   discovery_interface_, own_ip, prefixLength(subnet.mask), target_count,
+                   discovery_port_);
+    }
+    if (target_count == 0) {
+      // 网段里只有本机一个地址：没有可发送的目标，等一会儿再检查（网卡可能换网段）。
+      if (wait(std::chrono::microseconds(kDiscoveryRetryInterval))) {
+        break;
+      }
+      continue;
     }
 
-    // 等到下一个周期；stop() 会立即唤醒这里。
-    std::unique_lock<std::mutex> lock(broadcast_mutex_);
-    if (broadcast_cv_.wait_for(lock, kBroadcastInterval, [this] { return !running_.load(); })) {
-      break;
+    sweeping = true;
+    if (resume_pending) {
+      resume_pending = false;
+      WBC_LOG_INFO(kLogTag, "头显未连接，恢复设备发现单播");
     }
+    // 一轮约 1 秒；地址多的网段按 0.5 ms 一个地址的下限发送（/16 约 33 秒一轮）。
+    const int64_t interval_us = std::clamp<int64_t>(
+        kDiscoverySweepPeriod.count() / target_count, kDiscoveryMinIntervalUs, kDiscoveryMaxIntervalUs);
+    ++sweep_count;
+    bool failed = false;
+    bool stopped = false;
+    for (uint32_t index = 0; index < host_count; ++index) {
+      const uint32_t host = first_host + index;
+      if (!running_.load() || client_connected_.load()) {
+        stopped = true;
+        break;
+      }
+      if (host == subnet.address) {
+        continue;  // 不向自己发送
+      }
+      sockaddr_in destination{};
+      destination.sin_family = AF_INET;
+      destination.sin_port = htons(static_cast<uint16_t>(discovery_port_));
+      destination.sin_addr.s_addr = htonl(host);
+      const ssize_t sent = ::sendto(fd, packet.data(), packet.size(), 0,
+                                    reinterpret_cast<sockaddr*>(&destination), sizeof(destination));
+      if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && !failed) {
+        failed = true;
+        WBC_LOG_WARN(kLogTag, "设备发现单播发送失败（目标 {}）: {}",
+                     ipv4ToString(destination.sin_addr), std::strerror(errno));
+      }
+      if (wait(std::chrono::microseconds(interval_us))) {
+        stopped = true;
+        break;
+      }
+    }
+    WBC_LOG_DEBUG(kLogTag, "设备发现单播第 {} 轮{}（{} 个地址）", sweep_count,
+                  stopped ? "中断" : "完成", target_count);
   }
   ::close(fd);
 }
 
-XrServer::XrServer(int tcp_port, int broadcast_port)
-    : impl_(std::make_unique<Impl>(tcp_port, broadcast_port)) {}
+XrServer::XrServer(int tcp_port, int discovery_port, std::string discovery_interface)
+    : impl_(std::make_unique<Impl>(tcp_port, discovery_port, std::move(discovery_interface))) {}
 
 XrServer::~XrServer() = default;
 
@@ -931,5 +1108,8 @@ VrSnapshot XrServer::snapshot() const { return impl_->snapshot(); }
 bool XrServer::hasClient() const { return impl_->hasClient(); }
 
 bool XrServer::isStreaming() const { return impl_->isStreaming(); }
+
+std::string XrServer::clientIp() const { return impl_->clientIp(); }
+
 
 }  // namespace wbc::vr

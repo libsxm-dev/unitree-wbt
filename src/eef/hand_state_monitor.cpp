@@ -20,6 +20,7 @@
 #include <unitree/idl/go2/MotorCmds_.hpp>
 #include <unitree/idl/go2/MotorStates_.hpp>
 #include <unitree/idl/hg/HandCmd_.hpp>
+#include <unitree/idl/hg/LowCmd_.hpp>
 #include <unitree/idl/hg/HandState_.hpp>
 #include <unitree/idl/hg/LowState_.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
@@ -40,6 +41,7 @@ using GoMotorCmds = unitree_go::msg::dds_::MotorCmds_;
 using GoMotorStates = unitree_go::msg::dds_::MotorStates_;
 using HgHandCmd = unitree_hg::msg::dds_::HandCmd_;
 using HgHandState = unitree_hg::msg::dds_::HandState_;
+using HgLowCmd = unitree_hg::msg::dds_::LowCmd_;
 using HgLowState = unitree_hg::msg::dds_::LowState_;
 using InspireCmd = inspire::inspire_hand_ctrl;
 using InspireState = inspire::inspire_hand_state;
@@ -52,18 +54,8 @@ constexpr size_t kDex1InternalLeftMotor = 31;   // rt/lowstate 中的左手电�
 constexpr size_t kDex1InternalRightMotor = 33;  // rt/lowstate 中的右手电机
 constexpr int64_t kQueueLen = 10;  // 订阅队列长度（与旧版一致）
 
-// dex1 的归一化位置：q / 5.5。
-template <typename Motor>
-bool readDex1(const std::vector<Motor>& motors, double& out) {
-  if (motors.empty()) {
-    return false;
-  }
-  out = static_cast<double>(motors[0].q()) / kDex1FullScale;
-  return true;
-}
 
 // 把电机列表的前 count 个位置按 scale 换算后写入 destination[offset...]。
-// 消息比预期短时只更新已有的部分（与旧版一致）。
 template <typename Motor>
 void writeMotorSlice(const std::vector<Motor>& motors, size_t count, size_t offset,
                      double scale, std::vector<double>& destination) {
@@ -73,7 +65,6 @@ void writeMotorSlice(const std::vector<Motor>& motors, size_t count, size_t offs
   }
 }
 
-// 同上，输入是整型角度（因时手）。
 void writeAngleSlice(const std::vector<int16_t>& angles, size_t count, size_t offset,
                      double scale, std::vector<double>& destination) {
   const size_t n = std::min(count, angles.size());
@@ -161,31 +152,47 @@ struct HandStateMonitor::Impl {
         });
   }
 
-  void subscribeDex1() {
+  // dex1（外走线）、G1D / H2D：rt/dex1/{left,right}/state 与 rt/dex1/{left,right}/cmd。
+  void subscribeDex1External() {
     subscribeSides<GoMotorStates>(
         "rt/dex1/left/state", "rt/dex1/right/state", [this](const GoMotorStates& msg, size_t side) {
-          readDex1(msg.states(), state[side]);
+          if (msg.states().empty()) {
+            return;
+          }
+          state[side] = static_cast<double>(msg.states()[0].q()) / kDex1FullScale;
         });
     subscribeSides<GoMotorCmds>(
         "rt/dex1/left/cmd", "rt/dex1/right/cmd", [this](const GoMotorCmds& msg, size_t side) {
-          readDex1(msg.cmds(), command[side]);
+          if (msg.cmds().empty()) {
+            return;
+          }
+          command[side] = static_cast<double>(msg.cmds()[0].q()) / kDex1FullScale;
         });
   }
 
-  // dex1_internal：指令取 rt/hand_sdk（电机 0 / 2），状态取 rt/lowstate（电机 31 / 33）。
-  void subscribeDex1Internal() {
-    subscribe<GoMotorCmds>("rt/hand_sdk", [this](const GoMotorCmds& msg) {
-      if (msg.cmds().size() <= 2) {
-        return;
-      }
-      command[0] = static_cast<double>(msg.cmds()[0].q()) / kDex1FullScale;
-      command[1] = static_cast<double>(msg.cmds()[2].q()) / kDex1FullScale;
-    });
+  // dex1（wbc）与 dex1_internal：状态取 rt/lowstate 电机 31 / 33；指令 wbc 取 rt/hand_sdk（电机 0 / 2），
+  // g1d / h2d 的 dex1_internal 取 rt/lowcmd（电机 31 / 33）。
+  void subscribeGripper(bool lowcmd) {
     subscribe<HgLowState>("rt/lowstate", [this](const HgLowState& msg) {
       const auto& motors = msg.motor_state();
       state[0] = static_cast<double>(motors[kDex1InternalLeftMotor].q()) / kDex1FullScale;
       state[1] = static_cast<double>(motors[kDex1InternalRightMotor].q()) / kDex1FullScale;
     });
+    if (lowcmd) {
+      subscribe<HgLowCmd>("rt/lowcmd", [this](const HgLowCmd& msg) {
+        const auto& cmds = msg.motor_cmd();
+        command[0] = static_cast<double>(cmds[kDex1InternalLeftMotor].q()) / kDex1FullScale;
+        command[1] = static_cast<double>(cmds[kDex1InternalRightMotor].q()) / kDex1FullScale;
+      });
+    } else {
+      subscribe<GoMotorCmds>("rt/hand_sdk", [this](const GoMotorCmds& msg) {
+        if (msg.cmds().size() <= 2) {
+          return;
+        }
+        command[0] = static_cast<double>(msg.cmds()[0].q()) / kDex1FullScale;
+        command[1] = static_cast<double>(msg.cmds()[2].q()) / kDex1FullScale;
+      });
+    }
   }
 
   void subscribeBrainco() {
@@ -216,7 +223,8 @@ struct HandStateMonitor::Impl {
   }
 };
 
-HandStateMonitor::HandStateMonitor(EefType eef) : impl_(std::make_unique<Impl>(eef)) {
+HandStateMonitor::HandStateMonitor(EefType eef, RobotType robot)
+    : impl_(std::make_unique<Impl>(eef)) {
   if (eef == EefType::None) {
     return;
   }
@@ -231,10 +239,14 @@ HandStateMonitor::HandStateMonitor(EefType eef) : impl_(std::make_unique<Impl>(e
       impl_->subscribeDex3();
       break;
     case EefType::Dex1:
-      impl_->subscribeDex1();
+      if (robot == RobotType::Wbc) {
+        impl_->subscribeGripper(false);
+      } else {
+        impl_->subscribeDex1External();
+      }
       break;
     case EefType::Dex1Internal:
-      impl_->subscribeDex1Internal();
+      impl_->subscribeGripper(robot != RobotType::Wbc);
       break;
     case EefType::Brainco:
       impl_->subscribeBrainco();
