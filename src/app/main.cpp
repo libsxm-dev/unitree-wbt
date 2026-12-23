@@ -28,6 +28,7 @@
 #include <thread>
 
 #include "app/mobile_teleop_app.h"
+#include "app/replay.h"
 #include "app/teleop_app.h"
 #include "common/config.h"
 #include "common/logging.h"
@@ -106,6 +107,12 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     WBC_LOG_ERROR(kLogTag, "参数解析失败: {}", e.what());
     finish(kExitBadArguments);
+  }
+
+  if (config.replay) {
+    // 回放模式：旧版 --replay / --replay_episode / --replay_mode / --replay_hz /
+    // --eef auto 的入口；不启动 VR、采集与 HTTP 接口，结束后自行退出。
+    return wbc::replay::runReplayMode(config);
   }
 
   const std::string summary = describeConfig(config, log_file);

@@ -3,7 +3,8 @@
 //
 // 协议（image_server/include/udp_sender.h）：UDP 单向推流，默认端口 8823，
 // 每个包 = 24 字节小端包头 + 不超过 1400 字节的数据：
-//   frame_id(u64) total_packets(u32) packet_index(u32) payload_len(u32) image_id(u8) reserved(3)
+//   frame_id(u64) total_packets(u32) packet_index(u32) payload_len(u32) image_id(u8)
+//   encoding(u8) reserved(2)
 // 一帧被拆成多个包，接收端按 frame_id 重组，收齐全部包才算完整帧。
 //
 // 线程模型：接收线程只做"收包 + 重组"，完整帧放入每路各自的最新帧槽位；
@@ -23,13 +24,18 @@ enum class ImageId : uint8_t {
   LeftDepth = 0x03,   // 左腕深度（服务端原始字节：zstd 压缩帧，或未压缩的 Z16）
   RightRgb = 0x04,    // 右腕 RGB（JPEG）
   RightDepth = 0x05,  // 右腕深度（服务端原始字节：zstd 压缩帧，或未压缩的 Z16）
+  HeadRgb = 0x06,     // 头部 D435i RGB（JPEG，640x480）
+  HeadDepth = 0x07,   // 头部 D435i 深度（服务端原始字节：zstd 压缩帧，或未压缩的 Z16）
 };
 
-constexpr int kImageStreamCount = 5;
+constexpr int kImageStreamCount = 7;
 
 // 一帧完整图像的原始数据。
 struct ImageFrame {
   std::vector<uint8_t> data;
+  // 发送端为该路维护的帧号（24 字节 UDP 包头里的 frame_id）。同一路内从 0 递增；
+  // image_server 重启后会重新从 0 开始。录制时随图像一起写入，用于与相机侧原始帧对应。
+  uint64_t frame_id = 0;
   int64_t receive_time_ns = 0;  // 收齐时的本机单调时钟
 };
 

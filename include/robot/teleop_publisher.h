@@ -25,6 +25,10 @@ class TeleopPublisher {
   // 否则返回 false。
   bool startStream(const std::string& name);
 
+  // 按显式帧长度开始发送（旧版回放兼容：name 为 pico_smpl（82 维）或 pico_robot（36 维），
+  // 不带新版后缀规则）。frame_size 必须大于 0。
+  bool startStreamWithSize(const std::string& name, size_t frame_size);
+
   // 停止发送。
   void stopStream();
 

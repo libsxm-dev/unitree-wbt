@@ -1,5 +1,7 @@
 # Unitree Whole-Body Teleoperation
 
+[English](README.md) | [HTTP API Reference](API.md)
+
 本工程针对Unitree全身遥操作运控，提供一种通过Pico VR进行全身数据采集的方案，配合Pico VR的 XRoboToolkit 软件使用。当前支持Unitree G1、Unitree G1+人形机器人。本工程需要配合全身遥操作运控使用，请确保机器人固件版本 >= 1.5.8。本工程需要配合图像推流服务[image_server](https://github.com/libsxm-dev/image_server.git)使用。
 
 ## 目录结构
@@ -10,6 +12,8 @@
 | `src/` | VR通信、关节重映射等功能源码 |
 | `libs/` | 第三方依赖 |
 | `assets/` | 机器人模型 |
+| `services/` | 一体化服务程序（`image_server`、`wbc_web`、`brainco_hand`、`inspire_driver`、`inspire_h1_sdk`、`remote_start`） |
+| `build.sh` | 干净构建与 WBC-Toolbox 离线部署打包脚本 |
 
 模块划分：
 
@@ -37,6 +41,18 @@ mkdir build && cd build && cmake .. && make -j8
 
 > 需要 CMake ≥ 3.16 与支持 C++17 的编译器；支持 x86_64 与 aarch64。
 
+构建一体化服务程序（默认 `-DWBC_BUILD_SERVICES=ON`，可通过 `-DWBC_BUILD_SERVICES=OFF` 关闭）时的额外依赖：
+
+- `image_server`：`libzstd-dev`、`libzmq3-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`pkg-config`（RealSense 使用仓库自带的 `libs/realsense2`）
+- `wbc_web`：OpenCV、OpenSSL（≥ 1.1.1；不修改仓库自带 `libs/httplib` 时需 OpenSSL 3.x）、`libzmq3-dev`
+- `inspire_h1_sdk`（可选，`-DWBC_BUILD_INSPIRE_H1=ON`）：`Boost.ProgramOptions`、`yaml-cpp`
+
+生成适配 WBC-Toolbox 的离线部署包：
+
+```bash
+./build.sh
+```
+
 ## 运行
 
 ```bash
@@ -51,7 +67,7 @@ cd build
 
 | 参数 | 取值 | 默认值 | 说明 |
 |---|---|---|---|
-| `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none` | `none` | 末端类型 |
+| `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `inspire_h1` / `none` | `none` | 末端类型（`inspire` 为 `inspire_ftp` 别名；`auto` 仅用于回放） |
 | `--control_mode` | `controller` / `hand` | `controller` | 末端控制方式：VR手柄控制或手势控制 |
 | `--name` | `_robot` / `_smpl_stable` / `_smpl_fast` / `_arm_loco` | `_arm_loco` | 505 运控控制模式 |
 | `--dataset_dir` | 绝对路径 | `<工程目录>/datasets` | 数据集根目录 |
@@ -68,6 +84,22 @@ cd build
 > DDS 网卡通过环境变量 `WBC_NET_INTERFACE` 指定，默认 `eth0`。
 
 > `--control_mode hand` 支持所有类型末端，其中`dex1`夹爪使用拇指和食指的间距作为夹爪距离映射。
+
+新增回放与旧版兼容参数：
+
+| 参数 | 取值 | 默认值 | 说明 |
+|---|---|---|---|
+| `--replay` | 开关 | 关闭 | 在 505 状态下回放已录制的 MCAP episode |
+| `--replay_check` | 开关 | 关闭 | 仅校验 episode 并打印元数据，不连接机器人 |
+| `--replay_episode` | 文件路径 | 任务目录最新文件 | 指定回放的 MCAP 文件 |
+| `--replay_mode` | `action` / `state` | `action` | 回放 `actions.frame`（82 维）或 `states.robot_q_current`（36 维） |
+| `--replay_hz` | 正浮点数 | `30` | 基础回放频率（Hz） |
+| `--replay_speed` | 正浮点数 | `1.0` | 回放倍率 |
+| `--network_interface` / `--net` | 网卡名 | `WBC_NET_INTERFACE` 或 `eth0` | 覆盖 DDS 通信网卡 |
+| `--output_dir` | 目录路径 | `<安装根>/data` | 旧版 4 槽环形布局数据集目录 |
+| `--record` / `--api` | 开关 | 关闭 | 旧版兼容开关，启用 4 槽环形目录布局 |
+| `--image_server` | 主机地址 | `127.0.0.1` | `image_server` 相机管理接口地址（端口 8824） |
+| `--no_images` | 开关 | 关闭 | 不接收图像，录制黑屏占位 |
 
 ### 按键说明
 
@@ -114,8 +146,8 @@ MCAP 文件包含的两个通道：
 |---|---|
 | `idx` | 从 0 连续递增的帧序号 |
 | `sample_time_ns` | 时间戳 |
-| `colors` | 各相机RGB图像数据，`color_0` 头部左目、`color_1` 头部右目、`color_2` 左腕、`color_3` 右腕，JPEG 的 base64 编码 |
-| `depths` | `depth_0` 左腕深度、`depth_1` 右腕深度，每项为 `{encoding, width, height, channels, data}`。深度按 image_server 广播的格式逐帧自动选择流程（未压缩流编码为 16 位 PNG，zstd 流原样保存），`encoding` 含义见下方说明 |
+| `colors` | 各相机RGB图像数据，`color_0` 头部左目、`color_1` 头部右目、`color_2` 左腕、`color_3` 右腕（存在 D435i 头部彩色流 `0x06` 时附加 `head_rgb`），JPEG 的 base64 编码 |
+| `depths` | `depth_0` 左腕深度、`depth_1` 右腕深度（存在 D435i 头部深度流 `0x07` 时附加 `head_depth`），每项为 `{encoding, width, height, channels, data}`（可用时附加 `frame_id`、`receive_time_ns`、`depth_scale`）。深度按 image_server 广播的格式逐帧自动选择流程（未压缩流编码为 16 位 PNG，zstd 流原样保存），`encoding` 含义见下方说明 |
 | `states.robot_q_current` | 36 维：里程计 7（位置 3 + 四元数 4，w, x, y, z）+ 29 个关节位置 |
 | `states.hand_state` | 末端状态，维度取决于末端类型 |
 | `actions.name` | 该帧下发时的发送流名称（含模式后缀） |
@@ -146,6 +178,7 @@ MCAP 文件包含的两个通道：
 | `brainco` | `rt/brainco/{left,right}/cmd` | 支持 | 支持（6 维，0 张开、1 闭合） | 12 |  |
 | `inspire_ftp` | `rt/inspire_hand/ctrl/{l,r}` | 支持 | 支持（6 维，1 张开、0 闭合） | 12 | |
 | `inspire_dfx` | 同 `inspire_ftp` | 支持 | 支持 | 12 | |
+| `inspire_h1` | `rt/inspire_h1/{left,right}/cmd` | 支持 | 不支持 | 12 | 旧版兼容 |
 
 ## 数据采集方法
 

@@ -66,12 +66,31 @@ class InspireController final : public detail::TriggerController {
   }
 
  private:
+  void onReplayTargets(const std::vector<double>& targets) final {
+    if (targets.size() < 2 * kFingerNum) {
+      return;
+    }
+    send(left_, replayAngles(targets, 0));
+    send(right_, replayAngles(targets, kFingerNum));
+  }
+
   void onRetargeted(hand::HandSide side, const double* q, int count) final {
     Angles angles{};
     for (int i = 0; i < count; ++i) {
       angles[static_cast<size_t>(i)] = toAngleSet(q[i]);
     }
     send(side == hand::HandSide::Left ? left_ : right_, angles);
+  }
+
+  // 录制值是 angle / 1000（HandStateMonitor），旧版回放时按 round(v * 1000) 还原。
+  static Angles replayAngles(const std::vector<double>& targets, size_t offset) {
+    Angles angles{};
+    for (size_t i = 0; i < kFingerNum; ++i) {
+      const double scaled = targets[offset + i] * 1000.0;
+      const long rounded = std::lround(scaled);
+      angles[i] = static_cast<int16_t>(std::clamp<long>(rounded, -32768, 32767));
+    }
+    return angles;
   }
 
   static void send(detail::CmdPublisher<InspireCmd>& publisher, const Angles& angles) {

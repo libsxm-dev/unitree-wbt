@@ -176,6 +176,24 @@ bool TeleopPublisher::startStream(const std::string& name) {
   return true;
 }
 
+bool TeleopPublisher::startStreamWithSize(const std::string& name, size_t frame_size) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> lock(s.mutex);
+  if (frame_size == 0) {
+    return false;
+  }
+  if (!s.channel_ready) {
+    WBC_LOG_ERROR(kLogTag, "发布通道不可用，无法开始发送 {}", name);
+    return false;
+  }
+  s.name = name;
+  s.frame_size = frame_size;
+  s.frame_id = 0;
+  s.active = true;
+  WBC_LOG_INFO(kLogTag, "开始发送遥操作指令：name={}，frame 长度 {}", name, frame_size);
+  return true;
+}
+
 void TeleopPublisher::stopStream() {
   Impl& s = *impl_;
   std::lock_guard<std::mutex> lock(s.mutex);

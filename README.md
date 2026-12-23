@@ -1,5 +1,7 @@
 # Unitree Whole-Body Teleoperation
 
+[中文文档](README_CN.md) | [HTTP API Reference](API.md)
+
 This project provides a whole-body data collection solution for Unitree teleoperation using Pico VR together with the XRoboToolkit software for Pico VR. It currently supports the Unitree G1 and Unitree G1+ humanoid robots. This project is intended to be used with the whole-body teleoperation controller. Please ensure that the robot firmware version is >= 1.5.8. This project need to be used with [image_server](https://github.com/libsxm-dev/image_server.git).
 
 ## Directory Structure
@@ -10,6 +12,8 @@ This project provides a whole-body data collection solution for Unitree teleoper
 | `src/` | Source code for VR communication, joint remapping, and other functions |
 | `libs/` | Third-party dependencies |
 | `assets/` | Robot models |
+| `services/` | Integrated service executables (`image_server`, `wbc_web`, `brainco_hand`, `inspire_driver`, `inspire_h1_sdk`, `remote_start`) |
+| `build.sh` | Clean build and offline deployment packager for WBC-Toolbox |
 
 Module breakdown:
 
@@ -37,6 +41,18 @@ mkdir build && cd build && cmake .. && make -j8
 
 > Requires CMake >= 3.16 and a compiler with C++17 support. Supports x86_64 and aarch64.
 
+Additional dependencies when building integrated services (`-DWBC_BUILD_SERVICES=ON`, enabled by default; disable with `-DWBC_BUILD_SERVICES=OFF`):
+
+- `image_server`: `libzstd-dev`, `libzmq3-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev`, `pkg-config` (RealSense support uses bundled `libs/realsense2`)
+- `wbc_web`: OpenCV, OpenSSL (>= 1.1.1; OpenSSL 3.x required without modifying bundled `libs/httplib`), `libzmq3-dev`
+- `inspire_h1_sdk` (optional, `-DWBC_BUILD_INSPIRE_H1=ON`): `Boost.ProgramOptions`, `yaml-cpp`
+
+To produce an offline deployment archive compatible with WBC-Toolbox:
+
+```bash
+./build.sh
+```
+
 ## Launch
 
 ```bash
@@ -51,7 +67,7 @@ cd build
 
 | Argument | Values | Default | Description |
 |---|---|---|---|
-| `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none` | `none` | End-effector type |
+| `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `inspire_h1` / `none` | `none` | End-effector type (`inspire` aliases `inspire_ftp`; `auto` is replay-only) |
 | `--control_mode` | `controller` / `hand` | `controller` | End-effector control method: VR controller or hand gesture |
 | `--name` | `_robot` / `_smpl_stable` / `_smpl_fast` / `_arm_loco` | `_arm_loco` | 505 control mode |
 | `--dataset_dir` | Absolute path | `<project directory>/datasets` | Dataset root directory |
@@ -68,6 +84,22 @@ cd build
 > Set the DDS network interface with the `WBC_NET_INTERFACE` environment variable. The default is `eth0`.
 
 > `--control_mode hand` supports all end-effector types. For the `dex1` gripper, the distance between the thumb and index finger is mapped to the gripper opening.
+
+Additional replay and legacy compatibility arguments:
+
+| Argument | Values | Default | Description |
+|---|---|---|---|
+| `--replay` | flag | off | Replay a recorded MCAP episode on FSM 505 |
+| `--replay_check` | flag | off | Validate an episode and print metadata without connecting to the robot |
+| `--replay_episode` | File path | latest in task dir | Target MCAP file for replay |
+| `--replay_mode` | `action` / `state` | `action` | Replay `actions.frame` (82-dim) or `states.robot_q_current` (36-dim) |
+| `--replay_hz` | Positive float | `30` | Base replay rate (Hz) |
+| `--replay_speed` | Positive float | `1.0` | Replay speed multiplier |
+| `--network_interface` / `--net` | Interface name | `WBC_NET_INTERFACE` or `eth0` | Override DDS network interface |
+| `--output_dir` | Directory path | `<root>/data` | Legacy 4-slot ring buffer dataset directory |
+| `--record` / `--api` | flag | off | Legacy flags enabling the 4-slot ring buffer layout |
+| `--image_server` | Host/IP | `127.0.0.1` | Host for `image_server` camera status API (port 8824) |
+| `--no_images` | flag | off | Disable image reception and record black placeholders |
 
 ### Button Reference
 
@@ -136,8 +168,8 @@ Per-frame fields:
 |---|---|
 | `idx` | Frame index, incrementing continuously from 0 |
 | `sample_time_ns` | Timestamp |
-| `colors` | RGB image data from each camera: `color_0` is the left head camera, `color_1` the right head camera, `color_2` the left wrist camera, and `color_3` the right wrist camera. JPEG data is base64-encoded. |
-| `depths` | `depth_0` is left wrist depth and `depth_1` is right wrist depth. Each item has the form `{encoding, width, height, channels, data}`. The encoding is selected automatically for each frame according to the format broadcast by image_server (uncompressed streams are encoded as 16-bit PNG; zstd streams are stored as-is). See below for the meaning of `encoding`. |
+| `colors` | RGB image data from each camera: `color_0` is the left head camera, `color_1` the right head camera, `color_2` the left wrist camera, and `color_3` the right wrist camera (`head_rgb` is added when a D435i head RGB stream `0x06` is present). JPEG data is base64-encoded. |
+| `depths` | `depth_0` is left wrist depth and `depth_1` is right wrist depth (`head_depth` is added when a D435i head depth stream `0x07` is present). Each item has the form `{encoding, width, height, channels, data}` (plus `frame_id`, `receive_time_ns`, and `depth_scale` when available). The encoding is selected automatically for each frame according to the format broadcast by image_server (uncompressed streams are encoded as 16-bit PNG; zstd streams are stored as-is). See below for the meaning of `encoding`. |
 | `states.robot_q_current` | 36 dimensions: 7 for odometry (position 3 + quaternion 4, w, x, y, z) + positions of 29 joints |
 | `states.hand_state` | End-effector state; dimensions depend on the end-effector type |
 | `actions.name` | Name of the outgoing stream for that frame (including the mode suffix) |
@@ -168,6 +200,7 @@ Notes:
 | `brainco` | `rt/brainco/{left,right}/cmd` | Supported | Supported (6 dimensions, 0 open, 1 closed) | 12 | |
 | `inspire_ftp` | `rt/inspire_hand/ctrl/{l,r}` | Supported | Supported (6 dimensions, 1 open, 0 closed) | 12 | |
 | `inspire_dfx` | Same as `inspire_ftp` | Supported | Supported | 12 | |
+| `inspire_h1` | `rt/inspire_h1/{left,right}/cmd` | Supported | Not supported | 12 | Legacy compatibility |
 
 ## Data Collection Procedure
 

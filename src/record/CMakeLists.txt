@@ -3,6 +3,7 @@
 # mcap_impl.cpp 是全工程唯一的 MCAP_IMPLEMENTATION 单元。
 add_library(wbc_record STATIC
   image_stream.cpp
+  camera_info.cpp
   image_codec.cpp
   mcap_writer.cpp
   mcap_impl.cpp

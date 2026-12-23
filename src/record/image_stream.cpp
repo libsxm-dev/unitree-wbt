@@ -51,6 +51,8 @@ uint32_t maxPacketsFor(ImageId id) {
     case ImageId::RightRgb: return kMaxPacketsWrist;
     case ImageId::LeftDepth:
     case ImageId::RightDepth: return kMaxPacketsDepth;
+    case ImageId::HeadRgb:
+    case ImageId::HeadDepth: return kMaxPacketsHead;
   }
   return 0;
 }
@@ -84,7 +86,7 @@ uint64_t readLe64(const uint8_t* p) {
   return static_cast<uint64_t>(readLe32(p)) | static_cast<uint64_t>(readLe32(p + 4)) << 32;
 }
 
-// image_id（1~5）转成数组下标（0~4）；非法返回 -1。
+// image_id（1~7）转成数组下标（0~6）；非法返回 -1。
 int streamIndex(ImageId id) {
   const int value = static_cast<int>(id);
   return value >= 1 && value <= kImageStreamCount ? value - 1 : -1;
@@ -319,7 +321,7 @@ struct ImageStreamReceiver::Impl {
     }
   }
 
-  // 包所属的流下标：image_id 在 1~5 之间时返回 0~4，否则返回 -1。
+  // 包所属的流下标：image_id 在 1~7 之间时返回 0~6，否则返回 -1。
   // 过短的包只要还带着 image_id 字节（偏移 20）就仍然可以归属。
   static int streamIndexOf(const uint8_t* packet, size_t size) {
     if (size <= 20) {
@@ -360,6 +362,7 @@ struct ImageStreamReceiver::Impl {
     // 交换后重组槽的缓冲区被取走，下一帧由 begin() 重新分配。
     auto frame = std::make_shared<ImageFrame>();
     frame->data.swap(current.data);
+    frame->frame_id = frame_id;
     frame->receive_time_ns = now_ns;
     std::lock_guard<std::mutex> lock(stream.slot_mutex);
     stream.latest = std::move(frame);

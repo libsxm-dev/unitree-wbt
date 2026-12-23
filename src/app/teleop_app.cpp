@@ -25,6 +25,7 @@
 // （退出后机器人必须回到 801）。
 
 #include "app/teleop_app.h"
+#include "app/teleop_pipeline_state.h"
 
 #include <algorithm>
 #include <array>
@@ -412,13 +413,11 @@ struct TeleopApp::Impl {
   std::optional<int> last_fsm;                    // 上一次同步到的真实运控状态
   std::optional<int> pending_fsm;                 // 已请求、尚未生效的状态切换（X 键或 HTTP 接口）
   SteadyClock::time_point pending_deadline{};
-  bool pose_output_enabled = true;                // "姿态输出"开关（B 键）
+  TeleopPipelineState pipeline_state;             // 505 遥操核心门控状态（pose_output_enabled/frame_valid/补算）
   bool velocity_held = false;                     // 运控线程是否正在周期下发速度
   // 上一条 episode 仍在保存时按下的 Y / A：等收尾完成后由主循环自动补做，不阻塞主循环。
   bool pending_record_start = false;
   bool pending_record_delete = false;
-  // 姿态输出暂停期间切换遥操模式后，需要按新模式补算一帧（之后继续重复发布该帧）。
-  bool compute_once_while_paused = false;
   bool x_down = false;
   bool y_down = false;
   bool a_down = false;
@@ -430,13 +429,13 @@ struct TeleopApp::Impl {
   vr::BodyState body;                             // 重采样后的全身动捕
   std::vector<double> frame;                      // 当前模式下待发布的 frame
   std::vector<double> action_frame;               // 数据集里的 actions.frame
-  bool frame_valid = false;
   int64_t stream_seq = 0;                         // 发送流序号（每次 startStream 加一）
 
   // 诊断。
   int64_t cycle_count = 0;
   SteadyClock::time_point stats_start{};
   int64_t stats_cycles = 0;
+  TeleopDiagWindow diag;
   RateLimitedLog frame_failure_log{std::chrono::seconds(1)};
   RateLimitedLog stream_failure_log{std::chrono::seconds(1)};
   RateLimitedLog hand_failure_log{std::chrono::seconds(1)};
@@ -491,6 +490,11 @@ bool TeleopApp::Impl::start() {
     recorder_config.task_goal = config.task_goal;
     recorder_config.eef = config.eef;
     recorder_config.frequency = kRecordFrequencyHz;
+    // 旧版兼容：旧 --record/--api/--output_dir 走 4 槽环形布局，旧 --no_images 关闭图像，
+    // 旧 --image_server 指定相机（管理接口）主机。
+    recorder_config.legacy_ring = config.legacy_ring;
+    recorder_config.record_images = config.record_images;
+    recorder_config.camera_api_host = config.image_server_host;
     recorder = std::make_unique<record::Recorder>(recorder_config, *robot_state, *hand_state);
     api_dataset_dir = recorder->datasetDirectory();
     // Recorder::stop() 是异步的：写盘线程收尾完成后在写盘线程上回调这里。
@@ -819,20 +823,27 @@ void TeleopApp::Impl::enterTeleop() {
   // （B 键暂停 / 恢复用只清锚点的 reset()，保留暂停前的输出偏航）。
   robot_yaw.resetAll();
   smpl_yaw.resetAll();
-  frame_valid = false;
-  compute_once_while_paused = false;
+  // 关键修复：每次进入 505 必须恢复 pose_output_enabled = true，避免
+  // "B 键暂停 -> 退出 505 -> 再次进入 505" 后 frame_valid 永久为 false（零帧发布）。
+  const bool was_paused = pipeline_state.enterTeleop();
+  diag.resetStreamComparison();
   publisher->stopStream();
   hand_controller->applyFsmPreset(robot::kFsmTeleop);  // 各末端的 505 预设（夹爪没有预设）
-  WBC_LOG_INFO(kLogTag, "进入 505 遥操：重定向状态已重置，首帧偏航记为 0");
+  if (was_paused) {
+    WBC_LOG_INFO(kLogTag, "进入 505 遥操：检测到进入前姿态输出处于暂停态，已自动恢复开启；重定向状态已重置，首帧偏航记为 0");
+  } else {
+    WBC_LOG_INFO(kLogTag, "进入 505 遥操：重定向状态已重置，首帧偏航记为 0");
+  }
 }
 
 void TeleopApp::Impl::leaveTeleop(int new_fsm) {
   publisher->stopStream();
-  frame_valid = false;
-  compute_once_while_paused = false;
+  pipeline_state.leaveTeleop();
+  diag.resetStreamComparison();
   pending_record_start = false;  // Y 键只在 505 下有效：离开时丢弃尚未开始的录制请求
   velocity_held = false;
   loco->stopVelocity();
+  diag.recordVelocity(0.0, 0.0, 0.0);
   if (new_fsm == robot::kFsmWalkRun || new_fsm == robot::kFsmWalkRun1) {
     hand_controller->applyFsmPreset(new_fsm);
   } else {
@@ -842,7 +853,7 @@ void TeleopApp::Impl::leaveTeleop(int new_fsm) {
       hand_controller->applyTriggers(1.0, 1.0);  // 闭合
     }
   }
-  WBC_LOG_INFO(kLogTag, "离开 505 遥操：已停止发送并清零速度");
+  WBC_LOG_INFO(kLogTag, "离开 505 遥操：已停止发送并清零速度（new_fsm={}）", new_fsm);
 }
 
 void TeleopApp::Impl::expirePendingSwitch(const std::optional<int>& fsm) {
@@ -970,8 +981,8 @@ ActionResult TeleopApp::Impl::togglePoseOutput(Source source) {
   const char* who = sourceLabel(source, "B 键");
   ActionResult result;
   result.ok = true;
-  if (pose_output_enabled) {
-    pose_output_enabled = false;
+  if (pipeline_state.pose_output_enabled) {
+    pipeline_state.pausePoseOutput();
     recorder->pause();
     robot_yaw.setOutputOffset(robot_yaw.outputYaw());
     smpl_yaw.setOutputOffset(smpl_yaw.outputYaw());
@@ -979,7 +990,7 @@ ActionResult TeleopApp::Impl::togglePoseOutput(Source source) {
     WBC_LOG_INFO(kLogTag, "{}：姿态输出已暂停，继续重复发布最后一帧", who);
     return result;
   }
-  pose_output_enabled = true;
+  pipeline_state.resumePoseOutput();
   recorder->requestResume();
   resampler.reset();
   gmr.reset();
@@ -1114,14 +1125,11 @@ void TeleopApp::Impl::onGripClick() {
   mode = nextMode(mode);
   // 协议要求切换动作前停止旧发送端；新模式的 frame 维度不同，旧帧不能再用。
   publisher->stopStream();
-  frame_valid = false;
-  if (!pose_output_enabled) {
-    // 姿态输出暂停中：505 仍须持续发送（暂停语义是"重复发布最后一帧"），
-    // 所以用当前人体数据按新模式补算一帧，之后继续重复发布这一帧，直到按 B 恢复。
-    compute_once_while_paused = true;
-  }
+  pipeline_state.onModeSwitch();
+  resampler.reset();
+  diag.resetStreamComparison();
   WBC_LOG_INFO(kLogTag, "左手 grip 单击：遥操模式切换为 {}（frame {} 维）{}", modeSuffix(mode),
-                        modeFrameSize(mode), pose_output_enabled ? "" : "（姿态输出暂停中，补算一帧后保持）");
+                        modeFrameSize(mode), pipeline_state.pose_output_enabled ? "" : "（姿态输出暂停中，补算一帧后保持）");
   speak(modeSpeech(mode));
 }
 
@@ -1421,10 +1429,12 @@ void TeleopApp::Impl::applyVelocity(const Velocity& velocity, bool streaming) {
     return;
   }
   loco->setVelocity(velocity.vx, velocity.vy, velocity.vyaw);
+  diag.recordVelocity(velocity.vx, velocity.vy, velocity.vyaw);
   velocity_held = true;
 }
 
 void TeleopApp::Impl::releaseVelocity() {
+  diag.recordVelocity(0.0, 0.0, 0.0);
   if (!velocity_held) {
     return;
   }
@@ -1458,14 +1468,16 @@ void TeleopApp::Impl::handleTeleop(const vr::VrSnapshot& snapshot, bool streamin
     releaseVelocity();
   }
 
-  if (pose_output_enabled) {
+  diag.recordBodySample(snapshot.body.present, snapshot.body.timestamp_ns, SteadyClock::now());
+
+  if (pipeline_state.pose_output_enabled) {
     // 重采样没有产出新结果时沿用上一帧，不重复求解。
     if (resampler.update(snapshot.body, body) && body.present) {
+      diag.recordResamplerOutput();
       computeFrame();
     }
-  } else if (compute_once_while_paused) {
+  } else if (pipeline_state.consumeComputeOnceWhilePaused()) {
     // 暂停期间切换了遥操模式：按新模式补算一帧（用当前最新的人体数据，不经过重采样）。
-    compute_once_while_paused = false;
     if (snapshot.body.present) {
       body = snapshot.body;
       computeFrame();
@@ -1473,7 +1485,8 @@ void TeleopApp::Impl::handleTeleop(const vr::VrSnapshot& snapshot, bool streamin
   }
 
   publishFrame();
-  if (pose_output_enabled && frame_valid && publisher->active() && recorder->isRecording()) {
+  if (pipeline_state.pose_output_enabled && pipeline_state.frame_valid &&
+      publisher->active() && recorder->isRecording()) {
     submitRecording(velocity);
   }
   updateEndEffector(snapshot, streaming);
@@ -1522,18 +1535,19 @@ void TeleopApp::Impl::computeFrame() {
     }
   }
 
+  diag.recordRetarget(ok);
   if (!ok) {
     if (frame_failure_log.allow()) {
-      WBC_LOG_DEBUG(kLogTag, "模式 {} 重定向失败，沿用上一帧（期间另有 {} 次失败未记录）", modeSuffix(mode),
+      WBC_LOG_WARN(kLogTag, "模式 {} 重定向失败，沿用上一帧（期间另有 {} 次失败未记录）", modeSuffix(mode),
                              frame_failure_log.takeSuppressed());
     }
     return;
   }
-  frame_valid = true;
+  pipeline_state.recordFrameComputed(true);
 }
 
 void TeleopApp::Impl::publishFrame() {
-  if (!frame_valid) {
+  if (!pipeline_state.frame_valid) {
     return;
   }
   if (!publisher->active()) {
@@ -1546,9 +1560,11 @@ void TeleopApp::Impl::publishFrame() {
       }
       return;
     }
+    diag.resetStreamComparison();
   }
   // 暂停时同样走到这里：重复发布最后一帧，帧号照常递增。
-  publisher->publish(frame);
+  const bool published = publisher->publish(frame);
+  diag.recordPublish(published, frame);
 }
 
 void TeleopApp::Impl::submitRecording(const Velocity& velocity) {
@@ -1618,16 +1634,37 @@ void TeleopApp::Impl::logStats() {
   if (elapsed < kStatsInterval) {
     return;
   }
-  const double hz = static_cast<double>(stats_cycles) /
-                    std::chrono::duration<double>(elapsed).count();
+  const double elapsed_s = std::chrono::duration<double>(elapsed).count();
+  const double hz = static_cast<double>(stats_cycles) / elapsed_s;
   const int64_t frame_id = publisher->frameId();
   const bool streaming = xr_server->isStreaming();
   const bool recording = recorder->isRecording();
-  WBC_LOG_DEBUG(kLogTag, "周期统计：实际频率 {:.1f} Hz，模式 {}，fsm {}，帧号 {}，VR {}，"
-                         "姿态输出 {}，录制 {}",
-                         hz, modeSuffix(mode), fsmText(last_fsm), frame_id,
-                         streaming ? "发送中" : "未发送", pose_output_enabled ? "开" : "关",
-                         recording ? "录制中" : "未录制");
+  const bool in_teleop = last_fsm.has_value() && *last_fsm == robot::kFsmTeleop;
+  const int64_t body_age_ms = diag.bodyAgeMs(now);
+  const double body_new_hz = static_cast<double>(diag.vr_body_new) / elapsed_s;
+  const double resample_hz = static_cast<double>(diag.resampler_out) / elapsed_s;
+  if (in_teleop) {
+    WBC_LOG_INFO(
+        kLogTag,
+        "遥操诊断：loop={:.1f}Hz mode={} fsm={} frame_id={} vr={} body_age={}ms "
+        "body_new={:.1f}Hz resample={:.1f}Hz retarget={}/{} pub={}/{} dup={} "
+        "max_delta={:.4f} pose_out={} frame_valid={} rec={} vel=({:.2f},{:.2f},{:.2f})",
+        hz, modeSuffix(mode), fsmText(last_fsm), frame_id,
+        streaming ? "on" : "off", body_age_ms,
+        body_new_hz, resample_hz, diag.retarget_ok, diag.retarget_fail,
+        diag.pub_ok, diag.pub_fail, diag.pub_dup,
+        diag.max_joint_delta, pipeline_state.pose_output_enabled ? 1 : 0,
+        pipeline_state.frame_valid ? 1 : 0, recording ? 1 : 0,
+        diag.last_vx, diag.last_vy, diag.last_vyaw);
+  } else {
+    WBC_LOG_DEBUG(kLogTag, "周期统计：实际频率 {:.1f} Hz，模式 {}，fsm {}，帧号 {}，VR {}，"
+                           "姿态输出 {}，录制 {}",
+                           hz, modeSuffix(mode), fsmText(last_fsm), frame_id,
+                           streaming ? "发送中" : "未发送",
+                           pipeline_state.pose_output_enabled ? "开" : "关",
+                           recording ? "录制中" : "未录制");
+  }
+  diag.resetCounters();
   stats_start = now;
   stats_cycles = 0;
 }

@@ -46,6 +46,7 @@
 #include <turbojpeg.h>
 
 #include "common/logging.h"
+#include "record/camera_info.h"
 #include "record/depth_format.h"
 #include "record/image_codec.h"
 #include "record/image_stream.h"
@@ -79,6 +80,9 @@ constexpr size_t kMaxPendingFrames = 8;
 // 丢帧 / 深度尺寸不符等高频告警的最小间隔。
 constexpr auto kWarnInterval = std::chrono::seconds(5);
 
+// 相机管理接口的刷新间隔（秒）。
+constexpr int64_t kCameraRefreshIntervalNs = 1'000'000'000;
+
 // 采样线程晚到超过该时间时记一条限频 debug 日志（名义时间戳不变）。
 constexpr auto kSampleLateThreshold = std::chrono::milliseconds(5);
 
@@ -89,6 +93,8 @@ constexpr const char* kRobotId = "8730";
 constexpr const char* kAuthor = "unitree";
 constexpr const char* kEpisodePrefix = "episode_";
 constexpr const char* kEpisodeSuffix = ".mcap";
+// 旧版 4 槽环形缓冲的槽位数（episode_0000..0003），旧 remote 的四个方向键固定回放它们。
+constexpr int kMaxSavedEpisodes = 4;
 
 int64_t systemNowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -168,6 +174,33 @@ int scanLastEpisodeId(const fs::path& dir) {
   return last_id;
 }
 
+// 旧版环形槽位：返回最近写入的槽位编号（按文件修改时间），只认 0..kMaxSavedEpisodes-1。
+// 没有文件时返回 -1。下一次录制从它的下一个槽位开始循环覆盖。
+int scanLatestEpisodeSlot(const fs::path& dir) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) {
+    return -1;
+  }
+  int latest_id = -1;
+  fs::file_time_type latest_time{};
+  for (int id = 0; id < kMaxSavedEpisodes; ++id) {
+    const fs::path path = dir / episodeFileName(id);
+    std::error_code call_ec;
+    if (!fs::is_regular_file(path, call_ec) || call_ec) {
+      continue;
+    }
+    const fs::file_time_type write_time = fs::last_write_time(path, call_ec);
+    if (call_ec) {
+      continue;
+    }
+    if (latest_id < 0 || write_time > latest_time) {
+      latest_id = id;
+      latest_time = write_time;
+    }
+  }
+  return latest_id;
+}
+
 // 只读取 JPEG 头部的宽高，不解码像素。失败返回 false。
 bool readJpegSize(const std::vector<uint8_t>& jpeg, int& width, int& height) {
   width = 0;
@@ -186,15 +219,26 @@ bool readJpegSize(const std::vector<uint8_t>& jpeg, int& width, int& height) {
   return ok && width > 0 && height > 0;
 }
 
+// 图像/深度条目的公共结构。frame 非空时附带该帧的发送帧号与本机接收时间；
+// depth_scale > 0 时附带相机每深度单位对应的米数（image_server 的 depth_scale）。
 json imageEntry(const char* encoding, int width, int height, int channels,
-                const std::string& base64_data) {
-  return {
+                const std::string& base64_data, const ImageFrame* frame = nullptr,
+                double depth_scale = 0.0) {
+  json entry = {
       {"encoding", encoding},
       {"height", height},
       {"width", width},
       {"channels", channels},
       {"data", base64_data},
   };
+  if (frame != nullptr) {
+    entry["frame_id"] = frame->frame_id;
+    entry["receive_time_ns"] = frame->receive_time_ns;
+  }
+  if (depth_scale > 0.0) {
+    entry["depth_scale"] = depth_scale;
+  }
+  return entry;
 }
 
 // 数据是否以 zstd 帧标识开头（长度不足 4 字节时为 false，不会越界比较）。
@@ -217,11 +261,22 @@ struct PendingFrame {
   std::shared_ptr<const ImageFrame> right_rgb;    // 右腕 JPEG
   std::shared_ptr<const ImageFrame> left_depth;   // 左腕深度（服务端原始字节）
   std::shared_ptr<const ImageFrame> right_depth;  // 右腕深度（服务端原始字节）
+  // image_server 0x06/0x07：头部 D435i 的 RGB 与深度（可选）。
+  std::shared_ptr<const ImageFrame> head_rgb;
+  std::shared_ptr<const ImageFrame> head_depth;
+  bool head_stereo_seen = false;  // 头部双目流（0x01）是否曾经收到过数据
+  bool head_rgb_seen = false;     // 头部 D435i RGB（0x06）是否曾经收到过数据
+  bool head_depth_seen = false;   // 头部 D435i 深度（0x07）是否曾经收到过数据
   bool left_depth_seen = false;      // 该路深度流是否曾经收到过数据
   bool right_depth_seen = false;
   // 该路深度流是否出现过 zstd 帧（粘性：置位后不再清除），决定占位帧用哪种形式。
   bool left_depth_zstd_seen = false;
   bool right_depth_zstd_seen = false;
+  bool head_depth_zstd_seen = false;
+  // 相机管理接口给出的深度单位（1 个深度单位对应的米数），0 表示未知。
+  double head_depth_scale = 0.0;
+  double left_depth_scale = 0.0;
+  double right_depth_scale = 0.0;
 };
 
 // 图像快照为空（缺图 / 超时）时返回的空数据。
@@ -238,6 +293,7 @@ struct Recorder::Impl {
   const eef::HandStateMonitor& hand_state;
 
   ImageStreamReceiver image_receiver;
+  CameraInfoClient camera_info;
   McapJsonWriter writer;
 
   // 录制状态与写盘队列共用一把锁。
@@ -289,6 +345,9 @@ struct Recorder::Impl {
   // 所以不需要加锁：置位后随 PendingFrame 传给写盘线程，写盘线程不修改它。
   bool left_depth_zstd = false;
   bool right_depth_zstd = false;
+  bool head_depth_zstd = false;
+  // 相机管理接口的刷新节流（采样线程独占）。
+  int64_t last_camera_refresh_ns = 0;
 
   std::thread writer_thread;
   std::thread sampler_thread;
@@ -299,28 +358,44 @@ struct Recorder::Impl {
   std::string black_color_data;
   std::string zero_depth_png_data;
 
+  // 相机管理接口最近一次成功读取的 /api/camera/status（JSON 文本）与从其中解析出的
+  // 各相机 depth_scale。由采样线程更新，episode 开始时由 makeInfo() 读取后写入元数据。
+  mutable std::mutex camera_mutex;
+  std::string camera_status_json;
+  double camera_head_depth_scale = 0.0;
+  double camera_left_depth_scale = 0.0;
+  double camera_right_depth_scale = 0.0;
+
   Impl(const RecorderConfig& in_config, const robot::RobotStateMonitor& in_robot_state,
        const eef::HandStateMonitor& in_hand_state)
       : config(in_config),
         robot_state(in_robot_state),
         hand_state(in_hand_state),
-        image_receiver(in_config.image_port) {
+        image_receiver(in_config.image_port),
+        camera_info(in_config.camera_api_enabled, in_config.camera_api_host,
+                    in_config.camera_api_port) {
     config.frequency = std::max(1, config.frequency);
-    task_dir = fs::path(config.dataset_dir) / config.task_name / formatLocalDate("%Y_%m_%d");
+    task_dir = in_config.legacy_ring
+                   ? fs::path(config.dataset_dir) / config.task_name
+                   : fs::path(config.dataset_dir) / config.task_name / formatLocalDate("%Y_%m_%d");
     std::error_code ec;
     fs::create_directories(task_dir, ec);
     if (ec) {
       WBC_LOG_WARN(kLogTag, "创建数据集目录 {} 失败: {}", task_dir.string(), ec.message());
     } else {
-      // 启动时就把 episode_id 设为目录内已有的最大编号：A 键可以删除上一次运行留下的 episode。
-      episode_id = scanLastEpisodeId(task_dir);
+      // 启动时就把 episode_id 设为目录内已有的最新 episode：A 键可以删除上一次运行留下的 episode。
+      // 旧版环形布局按文件修改时间判断"最新"（槽位编号不递增），新版按最大编号。
+      episode_id = config.legacy_ring ? scanLatestEpisodeSlot(task_dir) : scanLastEpisodeId(task_dir);
       WBC_LOG_INFO(kLogTag, "数据集目录: {}，已有 episode 编号: {}", task_dir.string(),
                    episode_id);
     }
     // 图像服务不可用不影响录制：拉流失败时所有图像用黑屏代替。
-    if (!image_receiver.start()) {
-      WBC_LOG_WARN(kLogTag, "图像拉流未启动，录制将使用黑屏图像");
+    if (config.record_images) {
+      if (!image_receiver.start()) {
+        WBC_LOG_WARN(kLogTag, "图像拉流未启动，录制将使用黑屏图像");
+      }
     }
+    camera_info.start();
     writer_thread = std::thread(&Impl::writerLoop, this);
     sampler_thread = std::thread(&Impl::samplerLoop, this);
   }
@@ -359,13 +434,30 @@ struct Recorder::Impl {
         writer_thread.join();
       }
     }
+    camera_info.stop();
     if (!writer_abandoned) {
       image_receiver.stop();
     }
     return !writer_abandoned;
   }
 
+  json cameraStatusJson() const {
+    json cameras = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(camera_mutex);
+      if (!camera_status_json.empty()) {
+        try {
+          cameras = json::parse(camera_status_json);
+        } catch (const std::exception&) {
+          cameras = nullptr;
+        }
+      }
+    }
+    return cameras;
+  }
+
   json makeInfo() const {
+    json cameras = cameraStatusJson();
     return {
         {"version", "1.0.0"},
         {"robot", std::string(kRobotId) + " " + toString(config.eef)},
@@ -387,6 +479,9 @@ struct Recorder::Impl {
          }},
         {"tactile_names", {{"left_ee", json::array()}, {"right_ee", json::array()}}},
         {"sim_state", ""},
+        // image_server /api/camera/status 的快照：相机组合、型号/序列号、彩色与深度内参、
+        // depth_scale、最近一帧的采集时间/设备时间戳/设备帧号。接口不可用时为 null。
+        {"cameras", cameras},
     };
   }
 
@@ -415,8 +510,13 @@ struct Recorder::Impl {
       WBC_LOG_ERROR(kLogTag, "创建数据集目录 {} 失败: {}", task_dir.string(), ec.message());
       return false;
     }
-    const int next_id = scanLastEpisodeId(task_dir) + 1;
+    const int next_id = config.legacy_ring
+                            ? (episode_id < 0 ? 0 : (episode_id + 1) % kMaxSavedEpisodes)
+                            : scanLastEpisodeId(task_dir) + 1;
     const fs::path path = task_dir / episodeFileName(next_id);
+    if (config.legacy_ring && fs::exists(path, ec)) {
+      WBC_LOG_INFO(kLogTag, "旧版环形布局：覆盖槽位 {}", next_id);
+    }
     try {
       writer.open(path.string());
       const json meta = {{"info", makeInfo()}, {"text", makeText()}};
@@ -494,9 +594,15 @@ struct Recorder::Impl {
     }
     bool ok = true;
     try {
-      const json summary = {{"total_frames", frames},
+      // 收尾汇总：与旧版一样同时带上 info/text，旧回放读到这条汇总消息时仍能解析；
+      // 再带一次相机信息：录制开始时接口若不可用、中途恢复，这里能补上。
+      json cameras = cameraStatusJson();
+      const json summary = {{"info", makeInfo()},
+                            {"text", makeText()},
+                            {"total_frames", frames},
                             {"duration_s", duration_s},
-                            {"dropped_frames", dropped}};
+                            {"dropped_frames", dropped},
+                            {"cameras", cameras}};
       writer.writeMeta(summary.dump(), static_cast<uint64_t>(systemNowNs()));
       writer.finish();
     } catch (const std::exception& e) {
@@ -564,9 +670,14 @@ struct Recorder::Impl {
       WBC_LOG_WARN(kLogTag, "删除 {} 失败: {}", path.string(), ec.message());
       return false;
     }
-    --episode_id;
-    while (episode_id >= 0 && !fs::exists(task_dir / episodeFileName(episode_id), ec)) {
+    if (config.legacy_ring) {
+      // 旧版：槽位编号不递增，删除后按修改时间重新确定"最新"。
+      episode_id = scanLatestEpisodeSlot(task_dir);
+    } else {
       --episode_id;
+      while (episode_id >= 0 && !fs::exists(task_dir / episodeFileName(episode_id), ec)) {
+        --episode_id;
+      }
     }
     saved = false;
     episode_path.clear();
@@ -644,7 +755,10 @@ struct Recorder::Impl {
         frame.robot_q_current = snapshotRobotQ();
         frame.hand_state = hand_state.state();
         frame.hand_cmd = hand_state.command();
-        snapshotImages(frame);
+        snapshotImages(frame, static_cast<int64_t>(
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count()));
         lock.lock();
 
         // 采集快照期间已停止录制或已暂停：这一帧作废（pause() / stop() 返回后不再有新帧入队）。
@@ -731,25 +845,90 @@ struct Recorder::Impl {
     return q;
   }
 
+  // 刷新相机管理接口缓存（每秒一次）。解析 realsense 数组里的 name/depth_scale，
+  // 供帧里的深度条目和 episode 元数据使用。接口不可用时保持上一次值（或 0）。
+  void refreshCameraInfo(int64_t now_ns) {
+    if (!config.camera_api_enabled) {
+      return;
+    }
+    if (last_camera_refresh_ns != 0 && now_ns - last_camera_refresh_ns < kCameraRefreshIntervalNs) {
+      return;
+    }
+    last_camera_refresh_ns = now_ns;
+    const std::string status = camera_info.statusJson();
+    if (status.empty()) {
+      return;
+    }
+    try {
+      const json parsed = json::parse(status);
+      double head_scale = 0.0;
+      double left_scale = 0.0;
+      double right_scale = 0.0;
+      const auto cameras_it = parsed.find("realsense");
+      if (cameras_it != parsed.end() && cameras_it->is_array()) {
+        for (const json& camera : *cameras_it) {
+          const auto name_it = camera.find("name");
+          const auto scale_it = camera.find("depth_scale");
+          if (name_it == camera.end() || !name_it->is_string() || scale_it == camera.end() ||
+              !scale_it->is_number()) {
+            continue;
+          }
+          const std::string name = name_it->get<std::string>();
+          const double scale = scale_it->get<double>();
+          if (name == "head") {
+            head_scale = scale;
+          } else if (name == "left") {
+            left_scale = scale;
+          } else if (name == "right") {
+            right_scale = scale;
+          }
+        }
+      }
+      std::lock_guard<std::mutex> lock(camera_mutex);
+      camera_status_json = status;
+      camera_head_depth_scale = head_scale;
+      camera_left_depth_scale = left_scale;
+      camera_right_depth_scale = right_scale;
+    } catch (const std::exception&) {
+      // 非法 JSON：丢弃本次结果，下一轮再试。
+    }
+  }
+
   // 图像快照只取引用（latestShared），不在采样线程上拷贝整帧像素。
-  void snapshotImages(PendingFrame& frame) {
+  void snapshotImages(PendingFrame& frame, int64_t now_ns) {
+    refreshCameraInfo(now_ns);
     image_receiver.latestShared(ImageId::HeadStereo, frame.head);
+    image_receiver.latestShared(ImageId::HeadRgb, frame.head_rgb);
+    image_receiver.latestShared(ImageId::HeadDepth, frame.head_depth);
     image_receiver.latestShared(ImageId::LeftRgb, frame.left_rgb);
     image_receiver.latestShared(ImageId::RightRgb, frame.right_rgb);
     image_receiver.latestShared(ImageId::LeftDepth, frame.left_depth);
     image_receiver.latestShared(ImageId::RightDepth, frame.right_depth);
+    frame.head_stereo_seen = image_receiver.stats(ImageId::HeadStereo).complete_frames > 0;
+    frame.head_rgb_seen = image_receiver.stats(ImageId::HeadRgb).complete_frames > 0;
+    frame.head_depth_seen = image_receiver.stats(ImageId::HeadDepth).complete_frames > 0;
     frame.left_depth_seen = image_receiver.stats(ImageId::LeftDepth).complete_frames > 0;
     frame.right_depth_seen = image_receiver.stats(ImageId::RightDepth).complete_frames > 0;
     // 粘性标志在这里更新：快照到的这一帧以 zstd 标识开头就置位，之后不再清除。
     // 快照过期 / 缺失时没有数据可看，标志保持原值。
+    if (startsWithZstdMagic(imageData(frame.head_depth))) {
+      head_depth_zstd = true;
+    }
     if (startsWithZstdMagic(imageData(frame.left_depth))) {
       left_depth_zstd = true;
     }
     if (startsWithZstdMagic(imageData(frame.right_depth))) {
       right_depth_zstd = true;
     }
+    frame.head_depth_zstd_seen = head_depth_zstd;
     frame.left_depth_zstd_seen = left_depth_zstd;
     frame.right_depth_zstd_seen = right_depth_zstd;
+    {
+      std::lock_guard<std::mutex> lock(camera_mutex);
+      frame.head_depth_scale = camera_head_depth_scale;
+      frame.left_depth_scale = camera_left_depth_scale;
+      frame.right_depth_scale = camera_right_depth_scale;
+    }
   }
 
   void writerLoop() {
@@ -822,18 +1001,24 @@ struct Recorder::Impl {
       colors["color_0"] = imageEntry("jpeg", kColorWidth, kColorHeight, kColorChannels, black);
       colors["color_1"] = imageEntry("jpeg", kColorWidth, kColorHeight, kColorChannels, black);
     }
-    colors["color_2"] = wristEntry(imageData(frame.left_rgb));
-    colors["color_3"] = wristEntry(imageData(frame.right_rgb));
+    colors["color_2"] = wristEntry(frame.left_rgb);
+    colors["color_3"] = wristEntry(frame.right_rgb);
+    // D435i 头部 RGB（image_server 0x06）：键名 head_rgb，独立于双目切分出来的 color_0/1。
+    // 该流曾经出现过就写这个键，之后的帧缺失时用黑图占位。
+    if (frame.head_rgb_seen) {
+      colors["head_rgb"] = wristEntry(frame.head_rgb);
+    }
     return colors;
   }
 
-  // 手腕 RGB：直接保存原始 JPEG 字节，宽高取自 JPEG 头部。缺图或头部解析失败时用黑图。
-  json wristEntry(const std::vector<uint8_t>& jpeg) {
+  // 手腕 / 头部 D435i RGB：直接保存原始 JPEG 字节，宽高取自 JPEG 头部。缺图或头部解析失败时用黑图。
+  json wristEntry(const std::shared_ptr<const ImageFrame>& image) {
+    const std::vector<uint8_t>& jpeg = imageData(image);
     int width = 0;
     int height = 0;
     if (!jpeg.empty() && readJpegSize(jpeg, width, height)) {
       return imageEntry("jpeg", width, height, kColorChannels,
-                        base64Encode(jpeg.data(), jpeg.size()));
+                        base64Encode(jpeg.data(), jpeg.size()), image.get());
     }
     return imageEntry("jpeg", kColorWidth, kColorHeight, kColorChannels, blackColorData());
   }
@@ -886,14 +1071,21 @@ struct Recorder::Impl {
   // 该键从出现的那一帧起才有；键一旦出现就不会再消失（之后的帧写占位帧）。
   json buildDepths(const PendingFrame& frame) {
     json depths = json::object();
-    if (!frame.left_depth_seen && !frame.right_depth_seen) {
+    if (!frame.left_depth_seen && !frame.right_depth_seen && !frame.head_depth_seen) {
       return depths;
     }
     if (frame.left_depth_seen) {
-      appendDepth(depths, "depth_0", imageData(frame.left_depth), frame.left_depth_zstd_seen);
+      appendDepth(depths, "depth_0", frame.left_depth, frame.left_depth_zstd_seen,
+                  frame.left_depth_scale);
     }
     if (frame.right_depth_seen) {
-      appendDepth(depths, "depth_1", imageData(frame.right_depth), frame.right_depth_zstd_seen);
+      appendDepth(depths, "depth_1", frame.right_depth, frame.right_depth_zstd_seen,
+                  frame.right_depth_scale);
+    }
+    // D435i 头部深度（image_server 0x07）：键名 head_depth。该流曾经出现过就写这个键。
+    if (frame.head_depth_seen) {
+      appendDepth(depths, "head_depth", frame.head_depth, frame.head_depth_zstd_seen,
+                  frame.head_depth_scale);
     }
     return depths;
   }
@@ -905,21 +1097,23 @@ struct Recorder::Impl {
   //     并写占位帧；
   //   - 其余长度 → 限频 WARN 并写占位帧。
   // zstd_seen 是该路流的粘性标志（采样线程更新），决定占位帧用哪种形式。
-  void appendDepth(json& depths, const char* key, const std::vector<uint8_t>& raw,
-                   bool zstd_seen) {
+  void appendDepth(json& depths, const char* key, const std::shared_ptr<const ImageFrame>& image,
+                   bool zstd_seen, double depth_scale) {
+    const std::vector<uint8_t>& raw = imageData(image);
     if (raw.empty()) {
-      depths[key] = zeroDepthEntry(zstd_seen);  // 帧过期或缺失
+      depths[key] = zeroDepthEntry(zstd_seen, depth_scale);  // 帧过期或缺失
       return;
     }
     if (startsWithZstdMagic(raw)) {
       depths[key] = imageEntry("zstd", kDepthWidth, kDepthHeight, kDepthChannels,
-                               base64Encode(raw.data(), raw.size()));
+                               base64Encode(raw.data(), raw.size()), image.get(), depth_scale);
       return;
     }
     if (raw.size() == kRawDepthBytes) {
       std::string png_data;
       if (encodeRawDepthPng(raw, png_data)) {
-        depths[key] = imageEntry("png", kDepthWidth, kDepthHeight, kDepthChannels, png_data);
+        depths[key] = imageEntry("png", kDepthWidth, kDepthHeight, kDepthChannels, png_data,
+                                 image.get(), depth_scale);
         return;
       }
       if (depth_png_error.allow()) {
@@ -927,7 +1121,7 @@ struct Recorder::Impl {
                                "（期间另有 {} 次未记录）",
                       key, depth_png_error.takeSuppressed());
       }
-      depths[key] = zeroDepthEntry(zstd_seen);
+      depths[key] = zeroDepthEntry(zstd_seen, depth_scale);
       return;
     }
     // 尺寸不符（服务端分辨率变化或数据异常）：与缺图一样写全 0 深度占位帧。
@@ -938,7 +1132,7 @@ struct Recorder::Impl {
                    "（期间另有 {} 次未记录）",
                    key, raw.size(), kRawDepthBytes, depth_size_warn.takeSuppressed());
     }
-    depths[key] = zeroDepthEntry(zstd_seen);
+    depths[key] = zeroDepthEntry(zstd_seen, depth_scale);
   }
 
   // 把一帧未压缩的 Z16 字节（614400 字节，640x480 个 uint16 小端）编码成 16 位 PNG（base64）。
@@ -960,11 +1154,13 @@ struct Recorder::Impl {
   // 全 0 深度占位帧，按该路流的形式选择：
   //   - 出现过 zstd 帧 → 全 0 的 zstd 帧（base64 常量）；
   //   - 否则（未压缩流，或只收到过长度不符的帧）→ 全 0 的 16 位 PNG（首次使用时编码并缓存）。
-  json zeroDepthEntry(bool zstd_seen) {
+  json zeroDepthEntry(bool zstd_seen, double depth_scale) {
     if (zstd_seen) {
-      return imageEntry("zstd", kDepthWidth, kDepthHeight, kDepthChannels, kZeroDepthZstdBase64);
+      return imageEntry("zstd", kDepthWidth, kDepthHeight, kDepthChannels, kZeroDepthZstdBase64,
+                        nullptr, depth_scale);
     }
-    return imageEntry("png", kDepthWidth, kDepthHeight, kDepthChannels, zeroDepthPngData());
+    return imageEntry("png", kDepthWidth, kDepthHeight, kDepthChannels, zeroDepthPngData(),
+                      nullptr, depth_scale);
   }
 
   // 640x480 全 0 深度的 16 位 PNG（base64），首次使用时生成并缓存（写盘线程独占）。

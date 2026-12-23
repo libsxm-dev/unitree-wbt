@@ -10,7 +10,10 @@
 // 启动时会等待两侧的状态话题（各最多 1 秒）；超时则最多重启两次 brainco_hand.service。
 // 仍然不可用时只记 error 日志并照常下发指令。
 //
-// 重启命令是固定的（见 kRestartCommand）
+// 重要限制：本仓库无法得知“串口上到底有没有手”。brainco_hand_server 现在在没有
+// 有效手设备时不会退出（它留在进程内等待热插拔，并限速打印原因），因此主程序侧
+// 不会通过状态话题超时判断“设备无效”并反复重启服务——这只在旧服务自行退出时才发生。
+// 重启命令固定为 kRestartCommand，不受环境变量或配置文件改写。
 
 #include <algorithm>
 #include <array>
@@ -18,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -110,9 +114,13 @@ bool waitForHandService(const std::function<void()>& restart_service) {
     if (attempt == kMaxRestartAttempts) {
       break;
     }
-    WBC_LOG_WARN(kLogTag, "BrainCo 状态话题超时（{}: {}，{}: {}），第 {}/{} 次尝试重启 brainco_hand.service",
-                 kLeftStateTopic, left_ok ? "有数据" : "无数据", kRightStateTopic,
-                 right_ok ? "有数据" : "无数据", attempt + 1, kMaxRestartAttempts);
+    WBC_LOG_WARN(kLogTag,
+                 "BrainCo status topic timed out ({}: {}, {}: {}); "
+                 "interface: {}. Restart attempt {}/{} for brainco_hand.service",
+                 kLeftStateTopic, left_ok ? "ok" : "no data", kRightStateTopic,
+                 right_ok ? "ok" : "no data",
+                 std::getenv("WBC_NET_INTERFACE") ? std::getenv("WBC_NET_INTERFACE") : "(default)",
+                 attempt + 1, kMaxRestartAttempts);
     restart_service();
     std::this_thread::sleep_for(kRestartInterval);
   }
@@ -151,6 +159,14 @@ class BraincoController final : public detail::TriggerController {
   }
 
  private:
+  void onReplayTargets(const std::vector<double>& targets) final {
+    if (targets.size() < 2 * kFingerNum) {
+      return;
+    }
+    send(left_, left_msg_, replayPose(targets, 0));
+    send(right_, right_msg_, replayPose(targets, kFingerNum));
+  }
+
   void onRetargeted(hand::HandSide side, const double* q, int count) final {
     Pose pose{};
     for (int i = 0; i < count; ++i) {
@@ -161,6 +177,15 @@ class BraincoController final : public detail::TriggerController {
     } else {
       send(right_, right_msg_, pose);
     }
+  }
+
+  // 录制值 [0..5] 左手、[6..11] 右手；与旧版 set_replay_targets 一致（float，不缩放）。
+  static Pose replayPose(const std::vector<double>& targets, size_t offset) {
+    Pose pose{};
+    for (size_t i = 0; i < kFingerNum; ++i) {
+      pose[i] = static_cast<float>(std::clamp(targets[offset + i], 0.0, 1.0));
+    }
+    return pose;
   }
 
   // 初始化：所有电机的 dq 置 1.0（最大速度），q 保持 0。

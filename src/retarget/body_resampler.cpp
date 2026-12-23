@@ -22,13 +22,23 @@ namespace {
 
 constexpr const char* kTag = "retarget";
 constexpr int64_t kNanosecondsPerSecond = 1000000000LL;
-// 连续这么久没有新数据，就直接把最新一帧作为结果输出。
-constexpr int64_t kStaleTimeoutNs = 100 * 1000 * 1000LL;
 
 int64_t steadyNowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+bool isValidBody(const vr::BodyState& body) {
+  if (!body.present) {
+    return false;
+  }
+  for (std::size_t i = 0; i < vr::kBodyJointCount; ++i) {
+    if (!isFinite(body.positions[i]) || !isFinite(body.orientations[i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 vr::BodyState interpolate(const vr::BodyState& a, const vr::BodyState& b, double alpha) {
@@ -67,6 +77,15 @@ bool BodyResampler::update(const vr::BodyState& latest, vr::BodyState& out) {
     out = last_output_;
     return false;
   }
+  if (!isValidBody(latest)) {
+    static int64_t last_invalid_warn_ns = 0;
+    if (last_invalid_warn_ns == 0 || now_ns - last_invalid_warn_ns >= kNanosecondsPerSecond) {
+      WBC_LOG_WARN(kTag, "全身动捕数据含 NaN/Inf，丢弃本帧避免污染重采样器");
+      last_invalid_warn_ns = now_ns;
+    }
+    out = last_output_;
+    return false;
+  }
 
   if (!has_prev_) {
     has_prev_ = true;
@@ -80,13 +99,29 @@ bool BodyResampler::update(const vr::BodyState& latest, vr::BodyState& out) {
   }
 
   // 时间戳没有前进视为没有新数据（例如主循环重复传入同一帧）。
+  // 如果时间戳倒退（例如头显重连 / 重启导致 timeStampNs 归零或跳变），
+  // 必须重新锚定，否则后续帧会被永久判定为旧数据并锁死在断开前的最后一帧。
+  if (latest.timestamp_ns < curr_.timestamp_ns) {
+    static int64_t last_reset_warn_ns = 0;
+    if (last_reset_warn_ns == 0 || now_ns - last_reset_warn_ns >= kNanosecondsPerSecond) {
+      WBC_LOG_WARN(kTag,
+                   "全身动捕时间戳倒退（curr={} -> latest={}），重新锚定重采样器",
+                   curr_.timestamp_ns, latest.timestamp_ns);
+      last_reset_warn_ns = now_ns;
+    }
+    prev_ = latest;
+    curr_ = latest;
+    last_output_ = latest;
+    next_target_ns_ = latest.timestamp_ns + step_ns_;
+    last_new_data_ns_ = now_ns;
+    out = latest;
+    return true;
+  }
+
   const bool is_new = latest.timestamp_ns > curr_.timestamp_ns;
   if (!is_new) {
-    if (now_ns - last_new_data_ns_ >= kStaleTimeoutNs) {
-      last_output_ = curr_;
-      out = curr_;
-      return true;
-    }
+    // 没有新数据时保持上一次结果并返回 false，避免对同一旧帧反复求解 IK；
+    // 调用方仍会以 50 Hz 持续发布最后一帧以满足协议要求。
     out = last_output_;
     return false;
   }

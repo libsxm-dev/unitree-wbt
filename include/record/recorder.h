@@ -1,14 +1,20 @@
 #pragma once
 // 数据采集器：把遥操作过程中的图像、机器人状态与控制指令写入 MCAP 数据集。
 //
-// 目录结构：<dataset_dir>/<task_name>/<YYYY_MM_DD>/episode_XXXX.mcap
+// 目录结构（新版）：<dataset_dir>/<task_name>/<YYYY_MM_DD>/episode_XXXX.mcap
+// 旧版兼容布局（legacy_ring）：<dataset_dir>/<task_name>/episode_0000..0003.mcap，
+// 固定 4 个槽位、循环覆盖，对应旧工具箱 remote 的四个方向键回放。
 //
 // 每帧消息（/whole_body/frame）：
 //   idx, sample_time_ns, colors, depths, states, actions, tactiles, audios, sim_state
 //   - colors  ：color_0 头左目、color_1 头右目、color_2 左腕、color_3 右腕；
-//   - depths  ：depth_0 左腕深度、depth_1 右腕深度（没有深度流时为空对象）；
+//               D435i 头部为 head_rgb（独立于双目切分出来的 color_0/1）；
+//   - depths  ：depth_0 左腕深度、depth_1 右腕深度、head_depth 头部 D435i 深度
+//               （没有对应深度流时为空对象）；
 //               深度按 image_server 发来的格式自动选择流程：zstd 帧原样保存，
 //               未压缩的 Z16 编码为 16 位 PNG（见 record/depth_format.h）；
+//               每个条目带 frame_id（UDP 发送帧号）与 receive_time_ns（本机接收时刻），
+//               已知 depth_scale 时还带 depth_scale（米/深度单位）；
 //   - states  ：robot_q_current（36 维）、hand_state；
 //   - actions ：name（该帧下发时的控制模式名）、frame、hand_cmd。
 // 图像服务未启动或某一路缺失时，对应图像用黑屏（黑图 / 全 0 深度占位帧）替代。
@@ -34,6 +40,16 @@ struct RecorderConfig {
   // 图像拉流监听的 UDP 端口（绑定 0.0.0.0）。默认 8823，即 image_server 的推流端口；
   // 单元测试改用各自的端口，避免与真实 image_server 的广播帧混在一起。
   int image_port = ImageStreamReceiver::kDefaultPort;
+  // 旧版兼容：固定 4 个槽位循环覆盖，目录不含日期子目录（<dataset_dir>/<task_name>）。
+  // 旧 remote 的 UP/DOWN/LEFT/RIGHT 固定回放 episode_0000..0003。
+  bool legacy_ring = false;
+  // 兼容旧 --no_images：不启动图像拉流，录制只用黑屏/无深度。
+  bool record_images = true;
+  // 相机管理接口（image_server HTTP /api/camera/status）：用于 episode 元数据里的内参、
+  // depth_scale 与设备时间戳。接口不可用时录制照常进行。
+  bool camera_api_enabled = true;
+  std::string camera_api_host = "127.0.0.1";
+  int camera_api_port = 8824;
 };
 
 class Recorder {

@@ -126,6 +126,7 @@ class ControllerBase : public HandController {
   void applyTriggers(double left, double right) final;
   void applyRetargeted(hand::HandSide side, const hand::HandCommand& command) final;
   void applyFsmPreset(int fsm_id) final;
+  void applyReplayTargets(const std::vector<double>& targets) final;
 
  protected:
   // retarget_size：手势重映射指令的维度（Dex3 为 7，BrainCo / Inspire 为 6，
@@ -137,6 +138,8 @@ class ControllerBase : public HandController {
   virtual void onTriggers(double left, double right) = 0;
   virtual void onPreset(bool walking) = 0;
   virtual void onRetargeted(hand::HandSide side, const double* q, int count) = 0;
+  // Replay targets: already validated as finite; layout is effector-specific.
+  virtual void onReplayTargets(const std::vector<double>& /*targets*/) {}
 
   std::mutex mutex_;
   // 每侧最近一次下发的开合状态，供迟滞与预设使用。
@@ -192,10 +195,9 @@ std::unique_ptr<HandController> makeDex1InternalController(
 std::unique_ptr<HandController> makeDex3Controller();
 std::unique_ptr<HandController> makeBraincoController();
 std::unique_ptr<HandController> makeInspireController();
+std::unique_ptr<HandController> makeInspireH1Controller();
 
-// 仅供测试使用：restart_service 替换"重启 BrainCo 手服务"的默认实现
-// （默认执行 systemctl --no-ask-password restart brainco_hand.service），
-// 这样单元测试可以验证超时路径，又不会真的改动系统服务。
+// Optional restart callback override (default restarts brainco_hand.service).
 std::unique_ptr<HandController> makeBraincoController(std::function<void()> restart_service);
 
 }  // namespace wbc::eef::detail

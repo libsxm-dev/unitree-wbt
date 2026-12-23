@@ -4,6 +4,7 @@ add_executable(wbc_pico_teleop_cpp
   mobile_teleop_app.cpp
   vr_stream_bridge.cpp
   api_command_queue.cpp
+  replay.cpp
   main.cpp)
 # 仅用于没有机器人的离线测试：编译时跳过 H2D 的视频服务开关
 # （它要访问真实机器人；跳过时 H2D 头部双目流仍然会尝试接收）。

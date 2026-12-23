@@ -1,8 +1,9 @@
 #pragma once
 // 运行配置与命令行解析。
 //
-// 命令行只允许以下参数（其它任何参数都会报错退出）：
-//   --eef           末端类型：dex1 | dex1_internal | dex3 | brainco | inspire_ftp | inspire_dfx | none
+// 命令行允许的参数（新版 14 个，兼容下方旧版参数）：
+//   --eef           末端类型：dex1 | dex1_internal | dex3 | brainco | inspire_ftp | inspire_dfx |
+//                   inspire_h1 | none；兼容旧名 inspire（= inspire_ftp）与 inspire_h1
 //   --control_mode  末端控制方式：controller（手柄 trigger）| hand（手势），默认 controller
 //   --name          505 运控控制模式：_robot | _smpl_stable | _smpl_fast | _arm_loco，默认 _arm_loco
 //   --dataset_dir   数据集根目录，默认 <工程目录>/datasets
@@ -17,13 +18,29 @@
 //   --use-head      头部电机跟随人的头部运动（仅 h2d 有效）。不带取值的开关；不加时头部电机保持在 0 位。
 //   --vr_net        XRoboToolkit 设备发现使用的网卡名；不加时使用 DDS 的网卡。
 //   --stream_vr     与 XRoboToolkit 连接后，把头部双目视频流推给 VR。不带取值的开关。
+//
+// 旧版兼容参数（remote_start / wbc_web / 旧脚本的启动命令）：
+//   --target_fps N                    忽略（新版主循环固定 50 Hz），仅接受
+//   --network_interface IFACE / --net IFACE   同 WBC_NET_INTERFACE
+//   --record                          旧采集开关（新版采集器总是存在，Y 键切换）
+//   --api                             旧 HTTP 开关（新版总是启动 8085 接口）
+//   --output_dir DIR                  旧数据集根目录，固定 4 槽环形布局
+//   --image_server HOST               旧图像服务地址（新版用作相机管理接口地址）
+//   --no_images                       不接收图像，录制全黑占位
+//   --replay，--replay_episode PATH，--replay_mode action|state，
+//   --replay_hz HZ，--replay_speed SPEED   回放模式
+//   --replay_check                    只校验 episode 并打印摘要，不接触机器人
+//   --broadcast_addr/--broadcast_port、--cuda/--vis_vr3pt/--no_g1/--waist_tracking/--vis_smpl
+//                                     旧参数，接受并忽略
+//   --help / -h                       打印用法并退出
+// 旧的 --record / --api / --output_dir 表示旧数据集布局：<output_dir>/<task_name>/episode_0000..0003.mcap。
 
 #include <string>
 
 namespace wbc {
 
 // 末端执行器类型。
-enum class EefType { None, Dex1, Dex1Internal, Dex3, Brainco, InspireFtp, InspireDfx };
+enum class EefType { None, Dex1, Dex1Internal, Dex3, Brainco, InspireFtp, InspireDfx, InspireH1 };
 
 // 末端控制方式。
 enum class ControlMode { Controller, Hand };
@@ -55,8 +72,27 @@ struct AppConfig {
   // --vr_net：设备发现使用的网卡名；为空时使用 DDS 的网卡（network_interface）。
   std::string vr_net;
 
-  // DDS 使用的网卡名，不属于命令行参数：默认 eth0，可用环境变量 WBC_NET_INTERFACE 覆盖。
+  // DDS 使用的网卡名：默认 eth0，可用 --network_interface / --net 或
+  // 环境变量 WBC_NET_INTERFACE 覆盖。
   std::string network_interface = "eth0";
+
+  // ---- 旧版兼容 ----
+  // 旧数据集布局（固定 4 槽、目录不含日期）。由旧 --record / --api / --output_dir 启用；
+  // 显式给出 --dataset_dir 时按新版布局。
+  bool legacy_ring = false;
+  bool legacy_record = false;  // 旧 --record（记录器在新版总是存在）
+  bool legacy_api = false;     // 旧 --api（新版 HTTP 接口总是启动）
+  bool record_images = true;   // 旧 --no_images
+  std::string image_server_host = "127.0.0.1";  // 旧 --image_server，也用于相机管理接口
+
+  // ---- 回放 ----
+  bool replay = false;
+  bool replay_check = false;   // 只读取并校验 episode，不下发指令
+  bool eef_auto = false;       // --eef auto（仅回放）
+  std::string replay_episode;  // 为空时取任务目录里最新的 episode
+  std::string replay_mode = "action";  // action | state
+  double replay_hz = 30.0;
+  double replay_speed = 1.0;
 };
 
 // 解析命令行。参数非法时抛出 std::invalid_argument（消息可直接展示给用户）。
@@ -85,5 +121,8 @@ int modeFrameSize(TeleopMode mode);
 
 // 工程根目录：可执行文件位于 build/ 时取其上一级，否则取可执行文件所在目录。
 std::string projectRootDir();
+
+// 打印命令行用法（含新版与旧版兼容参数）。
+void printUsage(const char* argv0);
 
 }  // namespace wbc

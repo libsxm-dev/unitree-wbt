@@ -1,3 +1,31 @@
+# Build & release outputs
 build/
-.vscode/
+build_*/
+build-*/
 release/
+asset/
+*.zip
+*.tar.gz
+*.tgz
+
+# Runtime logs, datasets & local state
+logs/
+datasets/
+data/
+*.log
+*.mcap
+camera_state.json*
+camera_server.json*
+
+# IDE, editor & caches
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+CMakeCache.txt
+CMakeFiles/
+__pycache__/
+*.pyc
+*.swp
+*~
+.DS_Store

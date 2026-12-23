@@ -67,6 +67,19 @@ class Dex3Controller final : public detail::ControllerBase {
     send(right_, right_msg_, ratio, kRightSign);
   }
 
+  void onReplayTargets(const std::vector<double>& targets) final {
+    if (targets.size() < 2 * kMotorNum) {
+      return;
+    }
+    // 录制值就是关节角（rad），左右各 7 维，直接下发（与旧版 states/actions 一致）。
+    for (size_t i = 0; i < kMotorNum; ++i) {
+      left_msg_.motor_cmd()[i].q(static_cast<float>(targets[i]));
+      right_msg_.motor_cmd()[i].q(static_cast<float>(targets[kMotorNum + i]));
+    }
+    write(left_, left_msg_);
+    write(right_, right_msg_);
+  }
+
   void onRetargeted(hand::HandSide side, const double* q, int count) final {
     HgHandCmd& msg = side == hand::HandSide::Left ? left_msg_ : right_msg_;
     for (int i = 0; i < count; ++i) {
