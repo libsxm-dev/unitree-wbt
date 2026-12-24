@@ -3,20 +3,21 @@
 #include "common/config.h"
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 
 namespace wbc {
 namespace {
 
-constexpr std::array<const char*, 14> kAllowedArgs = {
+constexpr std::array<const char*, 19> kAllowedArgs = {
     "--eef", "--control_mode", "--name", "--dataset_dir",
     "--task_name", "--task_goal", "--log_dir", "--log_level", "--total",
-    "--robot", "--use_waist", "--use-head", "--vr_net", "--stream_vr"};
+    "--robot", "--use_waist", "--use-head", "--vr_net", "--stream_vr",
+    "--replay", "--replay_check", "--replay_episode", "--replay_mode", "--replay_hz"};
 
 // 解析非负整数：只接受纯数字（允许前导零），取值不能超过 int 的最大值。
 bool parseNonNegativeInt(const std::string& text, int& out) {
@@ -31,6 +32,20 @@ bool parseNonNegativeInt(const std::string& text, int& out) {
     }
   }
   out = static_cast<int>(value);
+  return true;
+}
+
+// 解析正浮点数：不允许尾随字符、NaN 或 Inf。
+bool parsePositiveDouble(const std::string& text, double& out) {
+  if (text.empty()) {
+    return false;
+  }
+  char* end = nullptr;
+  const double value = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || *end != '\0' || !std::isfinite(value) || value <= 0.0) {
+    return false;
+  }
+  out = value;
   return true;
 }
 
@@ -64,6 +79,7 @@ const char* toString(EefType eef) {
     case EefType::Brainco: return "brainco";
     case EefType::InspireFtp: return "inspire_ftp";
     case EefType::InspireDfx: return "inspire_dfx";
+    case EefType::InspireH1: return "inspire_h1";
   }
   return "unknown";
 }
@@ -124,6 +140,8 @@ bool parseEefType(const std::string& text, EefType& eef) {
     eef = EefType::InspireFtp;
   } else if (text == "inspire_dfx") {
     eef = EefType::InspireDfx;
+  } else if (text == "inspire_h1") {
+    eef = EefType::InspireH1;
   } else {
     return false;
   }
@@ -186,7 +204,8 @@ AppConfig parseArgs(int argc, char** argv) {
     config.network_interface = iface;
   }
 
-  std::array<bool, 14> seen{};  // 记录每个参数是否已经出现过，用于拒绝重复参数
+  std::array<bool, kAllowedArgs.size()> seen{};  // 记录每个参数是否已经出现过，用于拒绝重复参数
+  bool replay_suboption_seen = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -201,7 +220,9 @@ AppConfig parseArgs(int argc, char** argv) {
       throw std::invalid_argument("不支持的参数: " + arg +
                                   "（仅支持 --eef --control_mode --name --dataset_dir "
                                   "--task_name --task_goal --log_dir --log_level --total "
-                                  "--robot --use_waist --use-head --vr_net --stream_vr）");
+                                  "--robot --use_waist --use-head --vr_net --stream_vr "
+                                  "--replay --replay_check --replay_episode --replay_mode "
+                                  "--replay_hz）");
     }
     if (seen[static_cast<size_t>(arg_index)]) {
       throw std::invalid_argument("参数重复: " + arg);
@@ -219,6 +240,14 @@ AppConfig parseArgs(int argc, char** argv) {
       config.stream_vr = true;  // 不带取值的开关
       continue;
     }
+    if (arg == "--replay") {
+      config.replay = true;
+      continue;
+    }
+    if (arg == "--replay_check") {
+      config.replay_check = true;
+      continue;
+    }
     if (i + 1 >= argc) {
       throw std::invalid_argument("参数缺少取值: " + arg);
     }
@@ -230,10 +259,12 @@ AppConfig parseArgs(int argc, char** argv) {
     }
 
     if (arg == "--eef") {
-      if (!parseEefType(value, config.eef)) {
+      if (value == "auto") {
+        config.eef_auto = true;
+      } else if (!parseEefType(value, config.eef)) {
         throw std::invalid_argument("--eef 取值非法: " + value +
                                     "（可选 dex1 | dex1_internal | dex3 | brainco | "
-                                    "inspire_ftp | inspire_dfx | none）");
+                                    "inspire_ftp | inspire_dfx | inspire_h1 | none，回放另可选 auto）");
       }
     } else if (arg == "--control_mode") {
       if (value == "controller") {
@@ -299,11 +330,45 @@ AppConfig parseArgs(int argc, char** argv) {
         throw std::invalid_argument("--vr_net 取值非法: " + value + "（须为网卡名，例如 eth0、wlan0）");
       }
       config.vr_net = value;
+    } else if (arg == "--replay_episode") {
+      if (value.empty()) {
+        throw std::invalid_argument("--replay_episode 不能为空");
+      }
+      config.replay_episode = value;
+      replay_suboption_seen = true;
+    } else if (arg == "--replay_mode") {
+      if (value != "action" && value != "state") {
+        throw std::invalid_argument("--replay_mode 取值非法: " + value + "（可选 action | state）");
+      }
+      config.replay_mode = value;
+      replay_suboption_seen = true;
+    } else if (arg == "--replay_hz") {
+      if (!parsePositiveDouble(value, config.replay_hz) || config.replay_hz > 200.0) {
+        throw std::invalid_argument("--replay_hz 取值非法: " + value + "（须为 (0, 200] 范围内的数值）");
+      }
+      replay_suboption_seen = true;
     }
   }
 
+  const bool in_replay = config.replay || config.replay_check;
+  if (replay_suboption_seen && !in_replay) {
+    throw std::invalid_argument("--replay_episode / --replay_mode / --replay_hz 只能与 --replay 或 --replay_check 搭配使用");
+  }
+  if (config.eef_auto && !in_replay) {
+    throw std::invalid_argument("--eef auto 只能与 --replay 或 --replay_check 搭配使用");
+  }
+  if (in_replay && config.robot != RobotType::Wbc) {
+    throw std::invalid_argument(std::string("回放模式仅支持 --robot wbc（不支持 ") +
+                                toString(config.robot) + "）");
+  }
+  if (in_replay && !config.eef_auto &&
+      (config.eef == EefType::Dex1 || config.eef == EefType::Dex1Internal)) {
+    throw std::invalid_argument(std::string("回放模式暂不支持夹爪末端 --eef ") +
+                                toString(config.eef));
+  }
+
   // 手势控制只对带手指的末端有效；没有末端时两种方式都可以启动。
-  if (config.control_mode == ControlMode::Hand && !supportsHandControl(config.eef)) {
+  if (!in_replay && config.control_mode == ControlMode::Hand && !supportsHandControl(config.eef)) {
     throw std::invalid_argument(std::string("末端 ") + toString(config.eef) +
                                 " 不支持手势控制（--control_mode hand 仅支持 dex1 | dex1_internal | "
                                 "dex3 | brainco | inspire_ftp | inspire_dfx | none）");

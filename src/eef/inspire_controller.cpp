@@ -66,12 +66,33 @@ class InspireController final : public detail::TriggerController {
   }
 
  private:
+  void onReplayTargets(const std::vector<double>& targets) final {
+    if (targets.size() != 2 * kFingerNum) {
+      if (replay_size_warn_.allow(detail::kLogInterval)) {
+        WBC_LOG_WARN(kLogTag, "末端 inspire：回放目标维度 {}（期望 {}），已忽略（已省略 {} 条）",
+                     targets.size(), 2 * kFingerNum, replay_size_warn_.suppressed());
+      }
+      return;
+    }
+    send(left_, replayAngles(targets, 0));
+    send(right_, replayAngles(targets, kFingerNum));
+  }
+
   void onRetargeted(hand::HandSide side, const double* q, int count) final {
     Angles angles{};
     for (int i = 0; i < count; ++i) {
       angles[static_cast<size_t>(i)] = toAngleSet(q[i]);
     }
     send(side == hand::HandSide::Left ? left_ : right_, angles);
+  }
+
+  // 录制值为 angle / 1000（见 HandStateMonitor），限幅到 [0, 1] 后换算回 [0, 1000]。
+  static Angles replayAngles(const std::vector<double>& targets, size_t offset) {
+    Angles angles{};
+    for (size_t i = 0; i < kFingerNum; ++i) {
+      angles[i] = toAngleSet(targets[offset + i]);
+    }
+    return angles;
   }
 
   static void send(detail::CmdPublisher<InspireCmd>& publisher, const Angles& angles) {
@@ -82,6 +103,7 @@ class InspireController final : public detail::TriggerController {
 
   detail::CmdPublisher<InspireCmd> left_;
   detail::CmdPublisher<InspireCmd> right_;
+  detail::RateLimiter replay_size_warn_;
 };
 
 }  // namespace

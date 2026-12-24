@@ -96,3 +96,7 @@ foreach(module ${WBC_MODULES})
   endif()
 endforeach()
 
+option(WBC_BUILD_REMOTE_START "Build the remote_start launcher" ON)
+if(WBC_BUILD_REMOTE_START)
+  add_subdirectory(services/remote_start)
+endif()
