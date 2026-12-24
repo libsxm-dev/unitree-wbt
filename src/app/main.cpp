@@ -28,7 +28,6 @@
 #include <thread>
 
 #include "app/mobile_teleop_app.h"
-#include "app/replay.h"
 #include "app/teleop_app.h"
 #include "common/config.h"
 #include "common/logging.h"
@@ -107,10 +106,6 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     WBC_LOG_ERROR(kLogTag, "参数解析失败: {}", e.what());
     finish(kExitBadArguments);
-  }
-
-  if (config.replay || config.replay_check) {
-    finish(wbc::replay::runReplayMode(config, g_signal_count));
   }
 
   const std::string summary = describeConfig(config, log_file);

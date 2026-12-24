@@ -1,6 +1,6 @@
 // Pico 全身动捕 → 标准 SMPL 姿态（24 个关节的轴角，Y-up）。
 //
-// 对应原始 SMPL 重定向流程的前段：
+// 对应旧版 computeFromBodyPoses 的前段（reference/wbc_nx/src/main.cpp:838-861）：
 //   global[i] = normalize(q_body[i] ⊗ q_y180)，q_y180 为绕 Y 轴 180°
 //   local[i]  = inverse(global[parent]) ⊗ global[i]（根为 global 本身）
 //   输出各关节的旋转向量（w >= 0 的最短弧）

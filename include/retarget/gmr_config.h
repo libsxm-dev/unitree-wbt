@@ -5,7 +5,7 @@
 //   - 缩放表与两张任务表：GMR 仓库 general_motion_retargeting/ik_configs/xrobot_to_g1.json
 //     （params.py 中 "pico" → "unitree_g1" 实际指向该文件）；
 //   - Pico → 机器人坐标变换：wbc_pico_new/core/teleop/pico_data_thread.py
-//     （PicoReader._GMR_ROTATION / _GMR_TRANSLATION），与原始 GMR 参考实现一致。
+//     （PicoReader._GMR_ROTATION / _GMR_TRANSLATION），旧版 reference/wbc_nx/src/gmr.cpp 同值。
 //
 // 任务表项的格式与 JSON 一致：
 //   [人体关节, 位置权重, 姿态权重, 位置偏置(机体系), 旋转偏置四元数(wxyz)]

@@ -9,7 +9,6 @@
 //   brainco       12（左 6 + 右 6）  rt/brainco/{left,right}/{state,cmd}
 //   inspire_ftp   12（左 6 + 右 6）  rt/inspire_hand/{state,ctrl}/{l,r}，数值 angle / 1000
 //   inspire_dfx   12                 与 inspire_ftp 相同（wbc 场景下的约定）
-//   inspire_h1    12                 rt/inspire_h1/{left,right}/{state,cmd}，范围 [0, 1]
 //   none          0
 
 #include <memory>

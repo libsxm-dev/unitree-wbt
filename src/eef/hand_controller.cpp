@@ -81,20 +81,6 @@ void ControllerBase::applyRetargeted(hand::HandSide side, const hand::HandComman
   onRetargeted(side, command.q.data(), retarget_size_);
 }
 
-void ControllerBase::applyReplayTargets(const std::vector<double>& targets) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (const double value : targets) {
-    if (!std::isfinite(value)) {
-      if (retarget_warn_.allow(kLogInterval)) {
-        WBC_LOG_WARN(kLogTag, "末端 {}：回放目标含非有限数值，已忽略（已省略 {} 条）",
-                     toString(eef_), retarget_warn_.suppressed());
-      }
-      return;
-    }
-  }
-  onReplayTargets(targets);
-}
-
 void ControllerBase::applyFsmPreset(int fsm_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (isWalkRunFsm(fsm_id)) {
@@ -183,9 +169,6 @@ std::unique_ptr<HandController> createHandController(
       case EefType::InspireDfx:
         controller = detail::makeInspireController();
         break;
-      case EefType::InspireH1:
-        controller = detail::makeInspireH1Controller();
-        break;
       case EefType::None:
         break;
     }
@@ -225,7 +208,6 @@ bool handKindFor(EefType eef, hand::HandKind& kind) {
     case EefType::None:
     case EefType::Dex1:
     case EefType::Dex1Internal:
-    case EefType::InspireH1:
       break;
   }
   return false;

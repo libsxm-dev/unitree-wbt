@@ -819,8 +819,6 @@ void TeleopApp::Impl::enterTeleop() {
   // （B 键暂停 / 恢复用只清锚点的 reset()，保留暂停前的输出偏航）。
   robot_yaw.resetAll();
   smpl_yaw.resetAll();
-  // 每次进入 505 时恢复姿态输出，避免退出 505 前处于暂停状态导致重入后帧一直无效。
-  pose_output_enabled = true;
   frame_valid = false;
   compute_once_while_paused = false;
   publisher->stopStream();
@@ -1117,7 +1115,6 @@ void TeleopApp::Impl::onGripClick() {
   // 协议要求切换动作前停止旧发送端；新模式的 frame 维度不同，旧帧不能再用。
   publisher->stopStream();
   frame_valid = false;
-  resampler.reset();
   if (!pose_output_enabled) {
     // 姿态输出暂停中：505 仍须持续发送（暂停语义是"重复发布最后一帧"），
     // 所以用当前人体数据按新模式补算一帧，之后继续重复发布这一帧，直到按 B 恢复。

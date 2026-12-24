@@ -55,7 +55,7 @@ uint32_t maxPacketsFor(ImageId id) {
   return 0;
 }
 
-// UDP receive parameters shared with image_server.
+// 收包参数（与 image_client.cpp 一致）。
 constexpr int kRecvBatch = 64;
 constexpr size_t kPacketBufSize = 2048;
 constexpr int kPollTimeoutMs = 50;

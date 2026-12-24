@@ -151,18 +151,6 @@ class BraincoController final : public detail::TriggerController {
   }
 
  private:
-  void onReplayTargets(const std::vector<double>& targets) final {
-    if (targets.size() != 2 * kFingerNum) {
-      if (replay_size_warn_.allow(detail::kLogInterval)) {
-        WBC_LOG_WARN(kLogTag, "末端 brainco：回放目标维度 {}（期望 {}），已忽略（已省略 {} 条）",
-                     targets.size(), 2 * kFingerNum, replay_size_warn_.suppressed());
-      }
-      return;
-    }
-    send(left_, left_msg_, replayPose(targets, 0));
-    send(right_, right_msg_, replayPose(targets, kFingerNum));
-  }
-
   void onRetargeted(hand::HandSide side, const double* q, int count) final {
     Pose pose{};
     for (int i = 0; i < count; ++i) {
@@ -173,15 +161,6 @@ class BraincoController final : public detail::TriggerController {
     } else {
       send(right_, right_msg_, pose);
     }
-  }
-
-  // 录制值：[0..5] 左手、[6..11] 右手，限幅到 [0, 1]。
-  static Pose replayPose(const std::vector<double>& targets, size_t offset) {
-    Pose pose{};
-    for (size_t i = 0; i < kFingerNum; ++i) {
-      pose[i] = static_cast<float>(std::clamp(targets[offset + i], 0.0, 1.0));
-    }
-    return pose;
   }
 
   // 初始化：所有电机的 dq 置 1.0（最大速度），q 保持 0。
@@ -211,7 +190,6 @@ class BraincoController final : public detail::TriggerController {
   GoMotorCmds right_msg_;
   // 状态话题超时后用来重启手服务的函数（构造时注入）。
   std::function<void()> restart_service_;
-  detail::RateLimiter replay_size_warn_;
 };
 
 }  // namespace

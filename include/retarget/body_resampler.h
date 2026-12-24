@@ -26,8 +26,6 @@ class BodyResampler {
   vr::BodyState last_output_{};
   int64_t next_target_ns_ = 0;
   int64_t last_new_data_ns_ = 0;  // 最近一次收到新数据时的本机单调时钟
-  int64_t last_invalid_warn_ns_ = 0;
-  int64_t last_reset_warn_ns_ = 0;
 };
 
 }  // namespace wbc::retarget
