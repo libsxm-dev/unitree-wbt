@@ -1,3 +1,23 @@
-build/
+# Build & release outputs
+/build/
+/build_*/
+/build-*/
+/release/
+
+# Runtime logs & datasets
+/logs/
+/datasets/
+*.log
+
+# IDE, editor & caches
 .vscode/
-release/
+.idea/
+.cache/
+/compile_commands.json
+/CMakeCache.txt
+/CMakeFiles/
+__pycache__/
+*.pyc
+*.swp
+*~
+.DS_Store

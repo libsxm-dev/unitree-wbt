@@ -54,7 +54,6 @@ constexpr size_t kDex1InternalLeftMotor = 31;   // rt/lowstate 中的左手电�
 constexpr size_t kDex1InternalRightMotor = 33;  // rt/lowstate 中的右手电机
 constexpr int64_t kQueueLen = 10;  // 订阅队列长度（与旧版一致）
 
-
 // 把电机列表的前 count 个位置按 scale 换算后写入 destination[offset...]。
 template <typename Motor>
 void writeMotorSlice(const std::vector<Motor>& motors, size_t count, size_t offset,
@@ -175,12 +174,14 @@ struct HandStateMonitor::Impl {
   void subscribeGripper(bool lowcmd) {
     subscribe<HgLowState>("rt/lowstate", [this](const HgLowState& msg) {
       const auto& motors = msg.motor_state();
+      if (motors.size() <= kDex1InternalRightMotor) return;
       state[0] = static_cast<double>(motors[kDex1InternalLeftMotor].q()) / kDex1FullScale;
       state[1] = static_cast<double>(motors[kDex1InternalRightMotor].q()) / kDex1FullScale;
     });
     if (lowcmd) {
       subscribe<HgLowCmd>("rt/lowcmd", [this](const HgLowCmd& msg) {
         const auto& cmds = msg.motor_cmd();
+        if (cmds.size() <= kDex1InternalRightMotor) return;
         command[0] = static_cast<double>(cmds[kDex1InternalLeftMotor].q()) / kDex1FullScale;
         command[1] = static_cast<double>(cmds[kDex1InternalRightMotor].q()) / kDex1FullScale;
       });
@@ -203,6 +204,20 @@ struct HandStateMonitor::Impl {
         });
     subscribeSides<GoMotorCmds>(
         "rt/brainco/left/cmd", "rt/brainco/right/cmd", [this](const GoMotorCmds& msg, size_t side) {
+          writeMotorSlice(msg.cmds(), kFingerNum, side * kFingerNum, 1.0, command);
+        });
+  }
+
+  // inspire_h1：rt/inspire_h1/{left,right}/{state,cmd}，数值范围 [0, 1]。
+  void subscribeInspireH1() {
+    subscribeSides<GoMotorStates>(
+        "rt/inspire_h1/left/state", "rt/inspire_h1/right/state",
+        [this](const GoMotorStates& msg, size_t side) {
+          writeMotorSlice(msg.states(), kFingerNum, side * kFingerNum, 1.0, state);
+        });
+    subscribeSides<GoMotorCmds>(
+        "rt/inspire_h1/left/cmd", "rt/inspire_h1/right/cmd",
+        [this](const GoMotorCmds& msg, size_t side) {
           writeMotorSlice(msg.cmds(), kFingerNum, side * kFingerNum, 1.0, command);
         });
   }
@@ -255,6 +270,9 @@ HandStateMonitor::HandStateMonitor(EefType eef, RobotType robot)
     case EefType::InspireDfx:
       impl_->subscribeInspire();
       break;
+    case EefType::InspireH1:
+      impl_->subscribeInspireH1();
+      break;
     case EefType::None:
       break;
   }
@@ -278,6 +296,7 @@ int HandStateMonitor::dimension(EefType eef) {
     case EefType::Brainco:
     case EefType::InspireFtp:
     case EefType::InspireDfx:
+    case EefType::InspireH1:
       return 12;  // 左 6 + 右 6
     case EefType::None:
       return 0;

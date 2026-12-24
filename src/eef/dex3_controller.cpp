@@ -67,6 +67,26 @@ class Dex3Controller final : public detail::ControllerBase {
     send(right_, right_msg_, ratio, kRightSign);
   }
 
+  void onReplayTargets(const std::vector<double>& targets) final {
+    if (targets.size() != 2 * kMotorNum) {
+      if (replay_size_warn_.allow(detail::kLogInterval)) {
+        WBC_LOG_WARN(kLogTag, "末端 dex3：回放目标维度 {}（期望 {}），已忽略（已省略 {} 条）",
+                     targets.size(), 2 * kMotorNum, replay_size_warn_.suppressed());
+      }
+      return;
+    }
+    // 录制值为关节角（rad，左右各 7 维），按物理安全范围限幅后下发。
+    constexpr double kMaxReplayAngle = 2.0;
+    for (size_t i = 0; i < kMotorNum; ++i) {
+      left_msg_.motor_cmd()[i].q(
+          static_cast<float>(std::clamp(targets[i], -kMaxReplayAngle, kMaxReplayAngle)));
+      right_msg_.motor_cmd()[i].q(
+          static_cast<float>(std::clamp(targets[kMotorNum + i], -kMaxReplayAngle, kMaxReplayAngle)));
+    }
+    write(left_, left_msg_);
+    write(right_, right_msg_);
+  }
+
   void onRetargeted(hand::HandSide side, const double* q, int count) final {
     HgHandCmd& msg = side == hand::HandSide::Left ? left_msg_ : right_msg_;
     for (int i = 0; i < count; ++i) {
@@ -104,6 +124,7 @@ class Dex3Controller final : public detail::ControllerBase {
   detail::CmdPublisher<HgHandCmd> right_;
   HgHandCmd left_msg_;
   HgHandCmd right_msg_;
+  detail::RateLimiter replay_size_warn_;
 };
 
 }  // namespace

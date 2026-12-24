@@ -1,6 +1,6 @@
 // 偏航锚定：首帧偏航记为 0，之后输出 offset + 展开后的相对偏航。
 //
-// 对应旧版 processTeleopPose（reference/wbc_nx/src/main.cpp:1251-1303）：
+// 对应原始遥操流程中的偏航处理：
 //   暂停时 setOutputOffset(当前输出偏航)，恢复时 reset() 清空锚点但保留 offset，
 //   这样恢复后的第一帧从暂停前的偏航继续，机器人不会突然转向。
 //   重新进入遥操时用 resetAll()：锚点与 offset 一起清零，首帧输出偏航为 0。
