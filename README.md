@@ -1,5 +1,7 @@
 # Unitree Whole-Body Teleoperation
 
+[中文文档](README_CN.md) | [HTTP API](API.md)
+
 This project provides a whole-body data collection and episode replay solution for Unitree teleoperation using Pico VR together with the XRoboToolkit software for Pico VR. It currently supports the Unitree G1 and Unitree G1+ humanoid robots (as well as G1D and H2D mobile manipulation teleoperation). Ensure that the robot firmware version is >= 1.5.8 when using the whole-body teleoperation controller. Camera streaming for recording and VR preview is provided by the integrated [`services/image_server`](services/image_server/README.md) service.
 
 ## Directory Structure
