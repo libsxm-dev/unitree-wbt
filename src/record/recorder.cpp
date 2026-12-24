@@ -243,6 +243,11 @@ struct Recorder::Impl {
   ImageStreamReceiver image_receiver;
   McapJsonWriter writer;
 
+  // 头部双目的外部来源（见 Recorder::setHeadImageSource）。读写各加一次锁：
+  // 采样线程每次采样都要读，不能用一把大锁把它和录制状态绑在一起。
+  mutable std::mutex head_source_mutex;
+  std::function<bool(std::shared_ptr<const ImageFrame>&)> head_source;
+
   // 录制状态与写盘队列共用一把锁。
   mutable std::mutex mutex;
   std::condition_variable queue_cv;     // 有新帧入队、停止录制，或写盘线程需要退出
@@ -749,9 +754,24 @@ struct Recorder::Impl {
     }
   }
 
+  // 头部双目：设置了外部来源时取外部来源，否则取 image_server。
+  bool loadHeadImage(std::shared_ptr<const ImageFrame>& frame) const {
+    std::function<bool(std::shared_ptr<const ImageFrame>&)> source;
+    {
+      std::lock_guard<std::mutex> lock(head_source_mutex);
+      source = head_source;
+    }
+    if (source) {
+      return source(frame);
+    }
+    return image_receiver.latestShared(ImageId::HeadStereo, frame);
+  }
+
   // 图像快照只取引用（latestShared），不在采样线程上拷贝整帧像素。
   void snapshotImages(PendingFrame& frame) {
-    image_receiver.latestShared(ImageId::HeadStereo, frame.head);
+    if (!loadHeadImage(frame.head)) {
+      frame.head.reset();
+    }
     image_receiver.latestShared(ImageId::LeftRgb, frame.left_rgb);
     image_receiver.latestShared(ImageId::RightRgb, frame.right_rgb);
     image_receiver.latestShared(ImageId::LeftDepth, frame.left_depth);
@@ -1084,7 +1104,15 @@ std::string Recorder::currentEpisodePath() const {
 }
 
 bool Recorder::latestImage(ImageId id, std::shared_ptr<const ImageFrame>& frame) const {
+  if (id == ImageId::HeadStereo) {
+    return impl_->loadHeadImage(frame);
+  }
   return impl_->image_receiver.latestShared(id, frame);
+}
+
+void Recorder::setHeadImageSource(std::function<bool(std::shared_ptr<const ImageFrame>&)> source) {
+  std::lock_guard<std::mutex> lock(impl_->head_source_mutex);
+  impl_->head_source = std::move(source);
 }
 
 std::string Recorder::datasetDirectory() const {

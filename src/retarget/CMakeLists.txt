@@ -5,6 +5,7 @@ add_library(wbc_retarget STATIC
   ik_solver.cpp
   gmr_retarget.cpp
   smpl_retarget.cpp
+  pose82d.cpp
   yaw_anchor.cpp
   body_resampler.cpp
   h2_model.cpp

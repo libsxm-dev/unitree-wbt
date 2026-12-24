@@ -36,11 +36,6 @@ inline constexpr const char* kLogTag = "eef";
 
 namespace wbc::eef::detail {
 
-// 运控编号：801 / 802 为行走，505 为遥操。
-constexpr int kFsmWalkRun = 801;
-constexpr int kFsmWalkRun1 = 802;
-constexpr int kFsmTeleop = 505;
-
 // trigger 迟滞阈值：高于 0.8 闭合，低于 0.2 张开，中间保持上一状态。
 constexpr double kTriggerCloseThreshold = 0.8;
 constexpr double kTriggerOpenThreshold = 0.2;
@@ -55,9 +50,6 @@ constexpr size_t kRight = 1;
 inline size_t sideIndex(hand::HandSide side) {
   return side == hand::HandSide::Left ? kLeft : kRight;
 }
-
-// 运控编号是否为行走（801 / 802）。
-bool isWalkRunFsm(int fsm_id);
 
 // 限频器：第一次调用放行，之后每隔 interval 才再放行一次，其余调用只计数。
 class RateLimiter {
@@ -125,7 +117,7 @@ class ControllerBase : public HandController {
   bool supportsRetargeting() const final { return retarget_size_ > 0; }
   void applyTriggers(double left, double right) final;
   void applyRetargeted(hand::HandSide side, const hand::HandCommand& command) final;
-  void applyFsmPreset(int fsm_id) final;
+  void applyFsmPreset(FsmPreset preset) final;
 
  protected:
   // retarget_size：手势重映射指令的维度（Dex3 为 7，BrainCo / Inspire 为 6，
@@ -163,7 +155,7 @@ class TriggerController : public ControllerBase {
 
   // 两侧各下发一次开合指令（每侧一条消息；dex1_internal 两侧共用一条）。
   virtual void publishTrigger(bool left_closed, bool right_closed) = 0;
-  // 下发运控预设姿态：walking 为 true 表示 801 / 802，false 表示 505。
+  // 下发运控预设姿态：walking 为 true 表示走跑运控，false 表示全身遥操作。
   virtual void publishPreset(bool walking) = 0;
 
  private:

@@ -17,6 +17,12 @@
 
 namespace wbc::eef {
 
+// 运控切换时的末端预设。
+enum class FsmPreset {
+  WalkRun,  // 走跑运控预设
+  Teleop,   // 全身遥操作预设
+};
+
 class HandController {
  public:
   virtual ~HandController() = default;
@@ -26,11 +32,12 @@ class HandController {
   virtual void applyTriggers(double left, double right) = 0;
   // 下发手势重映射得到的关节指令。
   virtual void applyRetargeted(hand::HandSide side, const hand::HandCommand& command) = 0;
-  // 运控切换时的预设姿态：801 / 802 为行走预设，505 为遥操预设。
+  // 运控切换时的预设姿态：走跑运控预设 / 遥操预设。运控编号（801 / 505 等）由
+  // configs/robot.config 配置，调用方按编号判断后传入对应的预设，这里不解析编号。
   // 具体数值由各末端自己定义（dex3 行走收拢；brainco 行走下发全 0；
   // inspire 行走下发 {900,900,900,900,800,1000}），并不存在"行走一定收拢、遥操一定张开"的统一约定。
   // dex1 / dex1_internal 没有预设：夹爪只按夹爪值控制，XR 数据未就绪时保持当前位置。
-  virtual void applyFsmPreset(int fsm_id) = 0;
+  virtual void applyFsmPreset(FsmPreset preset) = 0;
   // 夹爪值（仅 dex1 / dex1_internal，其余末端为空操作）：left / right 的含义见 GripperValueTracker；
   // left_ready / right_ready 表示该侧数据是否就绪，未就绪时该侧夹爪保持当前位置。
   virtual void applyGripperValues(double left, double right, bool left_ready, bool right_ready) {

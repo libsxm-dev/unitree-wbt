@@ -105,7 +105,7 @@ class GripperControllerBase : public HandController {
   bool supportsRetargeting() const final { return false; }
   void applyTriggers(double /*left*/, double /*right*/) final {}
   void applyRetargeted(hand::HandSide /*side*/, const hand::HandCommand& /*command*/) final {}
-  void applyFsmPreset(int /*fsm_id*/) final {}
+  void applyFsmPreset(FsmPreset /*preset*/) final {}
 };
 
 // 带 200 Hz 控制线程的夹爪控制器：每个周期读取最近一次夹爪值与电机位置，按控制律计算并发布指令。

@@ -2,7 +2,7 @@
 // 串联成 50 Hz 的主循环。
 //
 // 线程结构见 include/app/teleop_app.h。本文件只占用主循环线程（以及析构时的当前线程）：
-//   - 每周期读取 VR 快照与真实运控状态，处理按键，重定向并下发 505 指令；
+//   - 每周期读取 VR 快照与真实运控状态，处理按键，重定向并下发全身遥操作指令；
 //   - 阻塞调用（运控客户端、语音播报、MCAP 写盘、图像拉流）都由各模块自己的工作线程完成。
 //   - HTTP 接口的处理函数运行在 HTTP 自己的线程上：GET 在 HTTP 线程上读取状态
 //     （get_fsm / get_record_state 读主循环刷新的镜像，无锁；get_voltage / get_task
@@ -12,17 +12,18 @@
 //     因此 HTTP 请求不会让主循环等待，也不会与主循环争抢任何锁。
 //
 // 状态：
-//   - 本地模式跟随真实运控状态（rt/sportmodestate）：505 遥操、801 走跑；
+//   - 本地模式跟随真实运控状态（rt/sportmodestate）：全身遥操作、走跑运控
+//     （各运控的编号由 configs/robot.config 配置）；
 //   - 遥操模式（_arm_loco / _robot / _smpl_stable / _smpl_fast）由命令行或左手 grip 单击决定；
 //   - "姿态输出"开关由 B 键切换：关闭时冻结并重复发布最后一帧，录制同步暂停。
 //
 // 安全约定：真实运控状态未知时不发送任何遥操作指令与速度。
 //
-// 退出（Ctrl+C / SIGTERM）时 shutdown() 依次：停止 HTTP 接口 → 清零速度 → 停止 505 发送流 →
-// 机器人处于 505（或刚请求进入 505）时请求切回 801 并等待真实状态变化（最多 3 秒）→
-// 末端下发 801 预设 → 保存正在录制的数据集 → 停止各工作线程。
-// 收尾中的等待可以被第二个 Ctrl+C（requestAbort()）立即打断；切回 801 的等待除外
-// （退出后机器人必须回到 801）。
+// 退出（Ctrl+C / SIGTERM）时 shutdown() 依次：停止 HTTP 接口 → 清零速度 → 停止遥操作发送流 →
+// 机器人处于全身遥操作（或刚请求进入）时请求切回走跑运控并等待真实状态变化（最多 3 秒）→
+// 末端下发走跑运控预设 → 保存正在录制的数据集 → 停止各工作线程。
+// 收尾中的等待可以被第二个 Ctrl+C（requestAbort()）立即打断；切回走跑运控的等待除外
+// （退出后机器人必须回到走跑运控）。
 
 #include "app/teleop_app.h"
 
@@ -57,6 +58,7 @@
 #include "retarget/body_resampler.h"
 #include "retarget/g1_model.h"
 #include "retarget/gmr_retarget.h"
+#include "retarget/pose82d.h"
 #include "retarget/smpl_retarget.h"
 #include "retarget/yaw_anchor.h"
 #include "robot/dds.h"
@@ -64,6 +66,8 @@
 #include "robot/robot_state.h"
 #include "robot/teleop_publisher.h"
 #include "robot/tts_worker.h"
+#include "video/h2d_stereo_receiver.h"
+#include "video/h2d_stereo_source.h"
 #include "video/vr_stream.h"
 #include "vr/vr_state.h"
 #include "vr/xr_server.h"
@@ -90,10 +94,10 @@ constexpr auto kEpisodeSaveTimeout = std::chrono::seconds(5);
 constexpr auto kEpisodeSavePollInterval = std::chrono::milliseconds(10);
 // 退出时留给运控线程下发零速度的时间。
 constexpr auto kVelocityStopGrace = std::chrono::milliseconds(100);
-// 退出时等待真实运控状态从 505 变回 801 的最长时间，以及轮询间隔。
+// 退出时等待真实运控状态从全身遥操作变回走跑运控的最长时间，以及轮询间隔。
 constexpr auto kExitFsmSwitchTimeout = std::chrono::seconds(3);
 constexpr auto kExitFsmPollInterval = std::chrono::milliseconds(10);
-// 收尾结束后留出的时间：让 801 末端预设等最后几条指令真正发到机器人。
+// 收尾结束后留出的时间：让走跑运控的末端预设等最后几条指令真正发到机器人。
 constexpr auto kFinalCommandGrace = std::chrono::milliseconds(200);
 // 强制收尾（第二个 Ctrl+C）检查标志的间隔。
 constexpr auto kAbortPollInterval = std::chrono::milliseconds(10);
@@ -127,8 +131,19 @@ constexpr const char* kSpeechSaved = "Saved";
 // 发送流名称：wbc_<启动时刻 Unix 秒>_<发送序号><模式后缀>。
 constexpr const char* kStreamPrefix = "wbc_";
 
-// API.md 中的"蹲起切换"：每次请求都会切换一次（蹲下 / 站起），不是一种稳定状态。
-constexpr int kFsmSquatToggle = 706;
+// teleop_version = old：旧版 Pose82D 协议（reference/82d.md）的协议判别字段与数据集里的动作名。
+constexpr const char* kOldStreamName = "pico_smpl";
+constexpr const char* kOldRecordName = "old";
+
+// API.md 中的"蹲起切换"（wbc::kFsmSquatToggle，706）：每次请求都会切换一次（蹲下 / 站起），
+// 不是一种稳定状态，不在 configs/robot.config 里配置（配置里写了会被拒绝）；
+// 程序只把它当作"每次都要下发"的切换请求。
+
+// head_cam_source = internal：合成头部双目帧的周期、单只眼睛停流的判定时间，
+// 以及停流告警的间隔（每 300 个周期一条，约 10 秒）。
+constexpr auto kHeadImagePeriod = std::chrono::milliseconds(33);
+constexpr auto kHeadImageStaleTimeout = std::chrono::seconds(1);
+constexpr uint64_t kHeadImageStaleLogInterval = 300;
 // 运控客户端等待机器人回复超时的返回码（unitree::robot::UT_ROBOT_ERR_CLIENT_API_TIMEOUT）。
 constexpr int kLocoClientTimeoutCode = 3104;
 
@@ -280,6 +295,7 @@ struct TeleopApp::Impl {
   explicit Impl(const AppConfig& in_config)
       : config(in_config),
         mode(in_config.teleop_mode),
+        old_protocol(in_config.robot_config.teleop_version == TeleopVersion::Old),
         start_unix_seconds(static_cast<int64_t>(std::time(nullptr))) {}
 
   bool start();
@@ -347,9 +363,9 @@ struct TeleopApp::Impl {
   api::VoltageResult apiGetVoltage() const;
   api::TaskResult apiGetTask();
 
-  // --- 505 遥操 ---
+  // --- 全身遥操作 ---
   void computeFrame();
-  void publishFrame();
+  void publishFrame(const vr::VrSnapshot& snapshot, bool streaming);
   void submitRecording(const Velocity& velocity);
   void updateEndEffector(const vr::VrSnapshot& snapshot, bool streaming);
   void updateHand(hand::HandRetargeter& retargeter, const vr::HandState& state,
@@ -359,9 +375,16 @@ struct TeleopApp::Impl {
   void applyVelocity(const Velocity& velocity, bool streaming);
   void releaseVelocity();
 
+  // --- 头部双目相机（head_cam_source = internal）---
+  void startHeadCamera();
+  void stopHeadCamera();
+  void headImageLoop();
+  bool latestHeadImage(std::shared_ptr<const record::ImageFrame>& frame) const;
+
   // --- 状态 ---
   AppConfig config;
   TeleopMode mode;
+  const bool old_protocol;  // teleop_version = old：旧版 Pose82D 协议
   int64_t start_unix_seconds = 0;
   std::atomic<bool> stop_requested{false};
   std::atomic<bool> abort_requested{false};  // 第二个 Ctrl+C：收尾中的等待立即结束
@@ -380,6 +403,14 @@ struct TeleopApp::Impl {
   std::unique_ptr<vr::XrServer> xr_server;
   std::unique_ptr<record::Recorder> recorder;
   std::unique_ptr<video::VrStreamPusher> vr_pusher;  // 仅 --stream_vr
+  // head_cam_source = internal：按 H2D 的方法接收头部双目，并合成 1280×480 的头部双目 JPEG
+  // 交给采集器（录制与 --stream_vr 都从采集器取头部双目）。
+  std::unique_ptr<video::H2dStereoReceiver> stereo;
+  bool head_services_switched = false;  // 本次运行改动了机器人上的视频服务（退出时不改回）
+  std::thread head_image_thread;
+  std::atomic<bool> head_image_running{false};
+  mutable std::mutex head_image_mutex;
+  std::shared_ptr<const record::ImageFrame> latest_head_image;  // head_image_mutex 保护
   std::unique_ptr<api::ApiServer> api_server;
 
   // HTTP 接口。
@@ -405,6 +436,7 @@ struct TeleopApp::Impl {
   retarget::GmrRetargeter gmr;
   retarget::YawAnchor robot_yaw{retarget::YawAnchor::Axis::Z};  // _robot 根姿态（Z-up）
   retarget::YawAnchor smpl_yaw{retarget::YawAnchor::Axis::Y};   // _smpl_* 骨盆全局旋转（Y-up）
+  retarget::YawAnchor old_yaw{retarget::YawAnchor::Axis::Z};    // 旧版协议根四元数（Z-up）的偏航锚定
   std::unique_ptr<hand::HandRetargeter> left_hand;
   std::unique_ptr<hand::HandRetargeter> right_hand;
 
@@ -430,6 +462,10 @@ struct TeleopApp::Impl {
   vr::BodyState body;                             // 重采样后的全身动捕
   std::vector<double> frame;                      // 当前模式下待发布的 frame
   std::vector<double> action_frame;               // 数据集里的 actions.frame
+  retarget::Pose82d old_base_frame{};             // 旧版协议：偏航锚定后、未叠加摇杆的 82 维 frame
+  bool old_base_fresh = false;                    // 旧版协议：old_base_frame 来自暂停 / 断流之后新算出的帧
+  std::vector<double> publish_frame;              // 本周期实际发布（并记录）的 frame
+  bool old_mode_notice_logged = false;            // 旧版协议下忽略模式切换的提示只记一次
   bool frame_valid = false;
   int64_t stream_seq = 0;                         // 发送流序号（每次 startStream 加一）
 
@@ -506,8 +542,14 @@ bool TeleopApp::Impl::start() {
       }
     });
 
-    // --stream_vr：头显连上遥操链路后，把 image_server 推来的头部双目 JPEG 原样单播给头显
-    // （image_server 的 UDP 协议，见 video/vr_stream.h）。头显被动监听，不需要发任何请求。
+    // 头部双目相机：usb = image_server（采集器的默认来源）；internal = H2D 的方法。
+    if (config.robot_config.head_cam_source == HeadCamSource::Internal) {
+      startHeadCamera();
+    }
+
+    // --stream_vr：头显连上遥操链路后，把采集器当前的头部双目 JPEG（usb = image_server，
+    // internal = H2D 的方法）按 image_server 的 UDP 协议单播给头显（交换红蓝后重新编码，
+    // 见 video/vr_stream.h）。头显被动监听，不需要发任何请求。
     if (config.stream_vr) {
       vr_pusher = std::make_unique<video::VrStreamPusher>(
           [this, last = std::shared_ptr<const record::ImageFrame>{}](
@@ -548,10 +590,32 @@ bool TeleopApp::Impl::start() {
 }
 
 void TeleopApp::Impl::logStartupInfo() const {
-  WBC_LOG_INFO(kLogTag, "按键：X 切换 801/505；Y 开始/结束录制（仅 505）；A 删除上一条 episode；"
-                        "B 暂停/恢复姿态输出；左手 grip 单击切换遥操模式");
-  WBC_LOG_INFO(kLogTag, "当前遥操模式 {}（frame {} 维），末端 {}，末端控制方式 {}", modeSuffix(mode),
-                        modeFrameSize(mode), toString(config.eef), toString(config.control_mode));
+  WBC_LOG_INFO(kLogTag,
+               "运控编号（configs/robot.config，型号 {}）：走跑 {}，遥操 {}",
+               config.robot_config.model, config.robot_config.walk_run, config.robot_config.teleop);
+  if (config.robot_config.head_cam_source == HeadCamSource::Internal) {
+    WBC_LOG_INFO(kLogTag, "头部双目相机：internal（H2D 的方法：stereo_patch_pc1 以 RTP/H.264 "
+                          "推到本机 {} / {} 端口）",
+                 video::StereoConfig{}.left_port, video::StereoConfig{}.right_port);
+  } else {
+    WBC_LOG_INFO(kLogTag, "头部双目相机：usb（image_server 推流，UDP 端口 {}）",
+                 record::ImageStreamReceiver::kDefaultPort);
+  }
+  WBC_LOG_INFO(kLogTag, "按键：X 切换 {}/{}；Y 开始/结束录制（仅 {}）；A 删除上一条 episode；"
+                        "B 暂停/恢复姿态输出{}",
+               config.robot_config.walk_run, config.robot_config.teleop, config.robot_config.teleop,
+               old_protocol ? "；左手 grip 单击无效（旧版协议只有一种指令格式）"
+                            : "；左手 grip 单击切换遥操模式");
+  if (old_protocol) {
+    WBC_LOG_INFO(kLogTag,
+                 "遥操作协议：old（Pose82D，name={}，frame {} 维；--name 与左手 grip 单击的模式切换不生效；"
+                 "遥操模式下摇杆控制左右腕、不下发速度；数据集 actions.name=\"{}\"）",
+                 kOldStreamName, retarget::kPose82dDims, kOldRecordName);
+  } else {
+    WBC_LOG_INFO(kLogTag, "遥操作协议：new；当前遥操模式 {}（frame {} 维）", modeSuffix(mode),
+                 modeFrameSize(mode));
+  }
+  WBC_LOG_INFO(kLogTag, "末端 {}，末端控制方式 {}", toString(config.eef), toString(config.control_mode));
   WBC_LOG_INFO(kLogTag, "DDS 网卡 {}（域号 {}）；VR 端口 TCP {} / UDP 单播发现 {}（网卡 {}）；图像端口 UDP {}",
                         config.network_interface, robot::kDdsDomain, vr::kTcpPort,
                         vr::kDiscoveryPort, config.vr_net.empty() ? config.network_interface : config.vr_net,
@@ -626,38 +690,40 @@ void TeleopApp::Impl::shutdown() {
 
   // 启动失败（未进入主循环）时不对末端与发送流做任何动作。
   if (started) {
-    // 先停 505 发送流，再处理运控状态：切换期间不能再有遥操作指令发到机器人。
+    // 先停遥操作发送流，再处理运控状态：切换期间不能再有遥操作指令发到机器人。
     if (publisher) {
       publisher->stopStream();
     }
 
-    // 机器人仍在 505 时切回 801。老版本退出时既不切运控也不下发 801 预设（只收拢末端），
-    // 这里按需求显式请求切回 801。其它编号（含 802）与未知状态都不切换，
+    // 机器人仍在全身遥操作时切回走跑运控。老版本退出时既不切运控也不下发走跑预设（只收拢末端），
+    // 这里按需求显式请求切回走跑运控。其它编号（含备用走跑编号 802）与未知状态都不切换，
     // 避免在不确定时改变机器人状态。
-    // 刚请求进入 505（X 键或 HTTP 接口）、真实状态还没变的窗口内按 Ctrl+C：机器人在途的请求是切到 505，
-    // 退出时同样要把它切回 801（运控线程"最新一次请求生效"，会覆盖排队中的 505 请求）。
+    // 刚请求进入全身遥操作（X 键或 HTTP 接口）、真实状态还没变的窗口内按 Ctrl+C：机器人在途的请求
+    // 是切到全身遥操作，退出时同样要把它切回走跑运控（运控线程"最新一次请求生效"，会覆盖排队中的请求）。
+    const RobotConfig& ids = config.robot_config;
     const std::optional<int> fsm = robot_state ? robot_state->fsmId() : std::nullopt;
-    const bool pending_teleop = pending_fsm.has_value() && *pending_fsm == robot::kFsmTeleop;
-    const bool need_back =
-        (fsm.has_value() && *fsm == robot::kFsmTeleop) || pending_teleop;
+    const bool pending_teleop = pending_fsm.has_value() && ids.isTeleop(*pending_fsm);
+    const bool need_back = (fsm.has_value() && ids.isTeleop(*fsm)) || pending_teleop;
     if (need_back) {
       if (!loco || !robot_state) {
-        WBC_LOG_WARN(kLogTag, "退出：运控线程或状态订阅不可用，无法请求切回 801");
+        WBC_LOG_WARN(kLogTag, "退出：运控线程或状态订阅不可用，无法请求切回走跑运控 {}", ids.walk_run);
       } else {
-        WBC_LOG_INFO(kLogTag, "退出：{}，请求切回 801",
-                      pending_teleop ? "已请求进入 505（真实状态尚未变化）" : "机器人处于 505 运控");
-        const uint64_t request_id = loco->requestFsmSwitch(robot::kFsmWalkRun);
+        WBC_LOG_INFO(kLogTag, "退出：{}，请求切回走跑运控 {}",
+                      pending_teleop ? "已请求进入全身遥操作（真实状态尚未变化）"
+                                     : "机器人处于全身遥操作运控",
+                      ids.walk_run);
+        const uint64_t request_id = loco->requestFsmSwitch(ids.walk_run);
         pending_fsm.reset();
         if (request_id == 0) {
-          WBC_LOG_WARN(kLogTag, "退出：运控线程未运行，无法请求切回 801");
+          WBC_LOG_WARN(kLogTag, "退出：运控线程未运行，无法请求切回走跑运控 {}", ids.walk_run);
         } else {
           const auto deadline = SteadyClock::now() + kExitFsmSwitchTimeout;
           bool switched = false;
           bool rejected = false;
           int reject_code = 0;
           while (true) {
-            // 只有确认"我们的 801 请求已被运控线程执行"之后才能接受"已是 801"：
-            // X 键在途的 505 请求会先把真实状态变成 505，再被这次请求覆盖回 801。
+            // 只有确认"我们的走跑运控请求已被运控线程执行"之后才能接受"已是走跑运控"：
+            // X 键在途的遥操作请求会先把真实状态变成遥操，再被这次请求覆盖回走跑运控。
             const std::optional<robot::FsmSwitchResult> result = loco->lastSwitchResult();
             const bool executed = result.has_value() && result->request_id == request_id;
             // 机器人明确拒绝（返回码非 0）时继续等也没有意义：立即结束等待。
@@ -667,43 +733,47 @@ void TeleopApp::Impl::shutdown() {
               break;
             }
             const std::optional<int> current = robot_state->fsmId();
-            switched = executed && current.has_value() && *current == robot::kFsmWalkRun;
-            // 强制收尾（第二个 Ctrl+C）不会打断这里的等待：退出后机器人必须回到 801。
+            switched = executed && current.has_value() && ids.isWalkRun(*current);
+            // 强制收尾（第二个 Ctrl+C）不会打断这里的等待：退出后机器人必须回到走跑运控。
             if (switched || SteadyClock::now() >= deadline) {
               break;
             }
             std::this_thread::sleep_for(kExitFsmPollInterval);
           }
           if (switched) {
-            WBC_LOG_INFO(kLogTag, "退出：已切回 801 运控");
+            WBC_LOG_INFO(kLogTag, "退出：已切回走跑运控 {}", ids.walk_run);
           } else if (rejected) {
-            WBC_LOG_WARN(kLogTag, "退出：机器人拒绝切换到 801（返回码 {}），停止等待", reject_code);
+            WBC_LOG_WARN(kLogTag, "退出：机器人拒绝切换到走跑运控 {}（返回码 {}），停止等待",
+                         ids.walk_run, reject_code);
           } else {
-            WBC_LOG_WARN(kLogTag, "退出：未能确认切回 801（{} 秒内真实运控状态未变为 801）",
-                         kExitFsmSwitchTimeout.count());
+            WBC_LOG_WARN(kLogTag, "退出：未能确认切回走跑运控 {}（{} 秒内真实运控状态未变为 {}）",
+                         ids.walk_run, kExitFsmSwitchTimeout.count(), ids.walk_run);
           }
         }
       }
     } else if (!fsm.has_value()) {
-      WBC_LOG_WARN(kLogTag, "退出：未收到 rt/sportmodestate，无法判断是否需要切回 801，不切换运控状态");
-    } else if (*fsm == robot::kFsmWalkRun) {
-      WBC_LOG_INFO(kLogTag, "退出：已在 801 运控，无需切换");
+      WBC_LOG_WARN(kLogTag,
+                   "退出：未收到 rt/sportmodestate，无法判断是否需要切回走跑运控，不切换运控状态");
+    } else if (ids.isWalkRun(*fsm)) {
+      WBC_LOG_INFO(kLogTag, "退出：已在走跑运控 {}，无需切换", *fsm);
     } else {
-      WBC_LOG_WARN(kLogTag, "退出：当前运控状态 {} 不是 505 / 801，退出时不切换运控状态", *fsm);
+      WBC_LOG_WARN(kLogTag, "退出：当前运控状态 {} 不是 {}（遥操）/ {}（走跑），退出时不切换运控状态",
+                   *fsm, ids.teleop, ids.walk_run);
     }
 
-    // 无论切换是否成功，末端都进入 801 运控定义的预设状态（与旧版 apply_fsm_preset(801) 一致）。
+    // 无论切换是否成功，末端都进入走跑运控定义的预设状态（与旧版 apply_fsm_preset(801) 一致）。
     if (hand_controller) {
-      hand_controller->applyFsmPreset(robot::kFsmWalkRun);
+      hand_controller->applyFsmPreset(eef::FsmPreset::WalkRun);
       if (eef::isGripperEef(config.eef)) {
         WBC_LOG_INFO(kLogTag, "退出：夹爪没有预设，保持当前位置（eef={}）", toString(config.eef));
       } else {
-        WBC_LOG_INFO(kLogTag, "退出：末端已下发 801 预设（eef={}）", toString(config.eef));
+        WBC_LOG_INFO(kLogTag, "退出：末端已下发走跑运控 {} 预设（eef={}）", ids.walk_run,
+                     toString(config.eef));
       }
     }
   }
 
-  // 机器人的收尾（停止 505 发送流、切回 801、末端预设）之后再停 HTTP 接口：
+  // 机器人的收尾（停止遥操作发送流、切回走跑运控、末端预设）之后再停 HTTP 接口：
   // stop() 要等在途请求结束，卡住的连接最多拖 3 秒，不能让它挡在机器人收尾之前。
   // 正在等待主循环或运控线程的请求会立即放弃并返回 555；此后的请求随接口一起关闭。
   stopApiServer();
@@ -739,6 +809,7 @@ void TeleopApp::Impl::shutdown() {
   if (xr_server) {
     xr_server->stop();
   }
+  stopHeadCamera();  // internal：先停合成线程与双目接收，采集器随后才释放
 
   // 采集器只持有线程与文件，不含 DDS 实体，可以正常析构。
   recorder.reset();
@@ -776,9 +847,10 @@ void TeleopApp::Impl::step() {
     grip_clicked = false;
   }
 
-  if (fsm.has_value() && *fsm == robot::kFsmTeleop) {
+  const RobotConfig& ids = config.robot_config;
+  if (fsm.has_value() && ids.isTeleop(*fsm)) {
     handleTeleop(snapshot, streaming);
-  } else if (fsm.has_value() && *fsm == robot::kFsmWalkRun) {
+  } else if (fsm.has_value() && ids.isWalkRun(*fsm)) {
     handleWalkRun(snapshot, streaming);
   } else {
     releaseVelocity();  // 其它状态（含未知）下不保留任何速度指令
@@ -796,8 +868,9 @@ void TeleopApp::Impl::syncFsm(const std::optional<int>& fsm) {
   if (!fsm.has_value() || fsm == last_fsm) {
     return;
   }
-  // 启动时本地模式按 801 处理（与旧版一致）：首次收到 801 不触发副作用。
-  const int previous = last_fsm.value_or(robot::kFsmWalkRun);
+  // 启动时本地模式按走跑运控处理（与旧版一致）：首次收到走跑运控不触发副作用。
+  const RobotConfig& ids = config.robot_config;
+  const int previous = last_fsm.value_or(ids.walk_run);
   const bool first_sync = !last_fsm.has_value();
   last_fsm = fsm;
   pending_fsm.reset();
@@ -805,9 +878,9 @@ void TeleopApp::Impl::syncFsm(const std::optional<int>& fsm) {
     WBC_LOG_INFO(kLogTag, "运控状态变化: {} -> {}", previous, *fsm);
   }
 
-  if (previous != robot::kFsmTeleop && *fsm == robot::kFsmTeleop) {
+  if (!ids.isTeleop(previous) && ids.isTeleop(*fsm)) {
     enterTeleop();
-  } else if (previous == robot::kFsmTeleop && *fsm != robot::kFsmTeleop) {
+  } else if (ids.isTeleop(previous) && !ids.isTeleop(*fsm)) {
     leaveTeleop(*fsm);
   }
 }
@@ -819,22 +892,26 @@ void TeleopApp::Impl::enterTeleop() {
   // （B 键暂停 / 恢复用只清锚点的 reset()，保留暂停前的输出偏航）。
   robot_yaw.resetAll();
   smpl_yaw.resetAll();
+  old_yaw.resetAll();
+  old_base_fresh = false;
   frame_valid = false;
   compute_once_while_paused = false;
   publisher->stopStream();
-  hand_controller->applyFsmPreset(robot::kFsmTeleop);  // 各末端的 505 预设（夹爪没有预设）
-  WBC_LOG_INFO(kLogTag, "进入 505 遥操：重定向状态已重置，首帧偏航记为 0");
+  hand_controller->applyFsmPreset(eef::FsmPreset::Teleop);  // 各末端的遥操预设（夹爪没有预设）
+  WBC_LOG_INFO(kLogTag, "进入全身遥操作 {}：重定向状态已重置，首帧偏航记为 0",
+               config.robot_config.teleop);
 }
 
 void TeleopApp::Impl::leaveTeleop(int new_fsm) {
   publisher->stopStream();
   frame_valid = false;
   compute_once_while_paused = false;
-  pending_record_start = false;  // Y 键只在 505 下有效：离开时丢弃尚未开始的录制请求
+  pending_record_start = false;  // Y 键只在全身遥操作下有效：离开时丢弃尚未开始的录制请求
   velocity_held = false;
   loco->stopVelocity();
-  if (new_fsm == robot::kFsmWalkRun || new_fsm == robot::kFsmWalkRun1) {
-    hand_controller->applyFsmPreset(new_fsm);
+  const RobotConfig& ids = config.robot_config;
+  if (ids.isWalkRun(new_fsm) || ids.isWalkRunAlt(new_fsm)) {
+    hand_controller->applyFsmPreset(eef::FsmPreset::WalkRun);
   } else {
     if (eef::isGripperEef(config.eef)) {
       hand_controller->applyGripperValues(0.0, 0.0, true, true);  // 夹爪：triggerValue 0（按到底）= 闭合
@@ -842,13 +919,13 @@ void TeleopApp::Impl::leaveTeleop(int new_fsm) {
       hand_controller->applyTriggers(1.0, 1.0);  // 闭合
     }
   }
-  WBC_LOG_INFO(kLogTag, "离开 505 遥操：已停止发送并清零速度");
+  WBC_LOG_INFO(kLogTag, "离开全身遥操作 {}：已停止发送并清零速度", ids.teleop);
 }
 
 void TeleopApp::Impl::expirePendingSwitch(const std::optional<int>& fsm) {
   // 只能等真实状态变化（syncFsm 清除标记）或 3 秒超时后清除。
   // 运控客户端返回非 0（超时、调用失败等）时，请求可能已经送到机器人并被执行，
-  // 不能据此提前清除：退出流程靠这个标记判断"是否还有一条在途的 505 请求"。
+  // 不能据此提前清除：退出流程靠这个标记判断"是否还有一条在途的全身遥操作请求"。
   if (!pending_fsm.has_value() || SteadyClock::now() < pending_deadline) {
     return;
   }
@@ -904,9 +981,9 @@ void TeleopApp::Impl::updateEdges(const vr::VrSnapshot& snapshot) {
 }
 
 void TeleopApp::Impl::onXPressed(const std::optional<int>& fsm) {
-  // 801 → 505；其它任何状态（含 802 / 0 / 1 / 706）→ 801。
-  const int next = fsm.value_or(robot::kFsmWalkRun) == robot::kFsmWalkRun ? robot::kFsmTeleop
-                                                                          : robot::kFsmWalkRun;
+  // 走跑运控 → 全身遥操作；其它任何状态（含备用走跑编号 802、零力矩、阻尼、蹲起切换）→ 走跑运控。
+  const RobotConfig& ids = config.robot_config;
+  const int next = ids.isWalkRun(fsm.value_or(ids.walk_run)) ? ids.teleop : ids.walk_run;
   requestFsmSwitch(next, fsm, Source::Controller);
 }
 
@@ -920,7 +997,7 @@ void TeleopApp::Impl::onAPressed() { deleteLastEpisode(Source::Controller); }
 
 // X 键与 HTTP /switch_fsm 共用：请求切换运控状态。
 // 切换本身由运控线程异步执行；这里只登记"已请求、等待真实状态变化"，
-// 使 X 键在真实状态变化前不会重复请求，退出时也能知道是否要切回 801。
+// 使 X 键在真实状态变化前不会重复请求，退出时也能知道是否要切回走跑运控。
 // HTTP 调用方另外在 HTTP 线程上等待运控线程的执行结果（见 apiSwitchFsm）。
 ActionResult TeleopApp::Impl::requestFsmSwitch(int target, const std::optional<int>& fsm,
                                                Source source) {
@@ -975,6 +1052,8 @@ ActionResult TeleopApp::Impl::togglePoseOutput(Source source) {
     recorder->pause();
     robot_yaw.setOutputOffset(robot_yaw.outputYaw());
     smpl_yaw.setOutputOffset(smpl_yaw.outputYaw());
+    old_yaw.setOutputOffset(old_yaw.outputYaw());
+    old_base_fresh = false;
     resampler.reset();
     WBC_LOG_INFO(kLogTag, "{}：姿态输出已暂停，继续重复发布最后一帧", who);
     return result;
@@ -985,6 +1064,8 @@ ActionResult TeleopApp::Impl::togglePoseOutput(Source source) {
   gmr.reset();
   robot_yaw.reset();  // 锚点清空、输出偏航基准保留，恢复后从暂停前的偏航继续
   smpl_yaw.reset();
+  old_yaw.reset();
+  old_base_fresh = false;
   WBC_LOG_INFO(kLogTag, "{}：姿态输出已恢复", who);
   result.state = true;
   return result;
@@ -1019,17 +1100,20 @@ void TeleopApp::Impl::retryPendingRecorderRequests() {
   }
 }
 
-// Y 键与 HTTP /record 共用：开始 / 结束录制（仅在 505 遥操状态下有效）。
+// Y 键与 HTTP /record 共用：开始 / 结束录制（仅在全身遥操作状态下有效）。
 ActionResult TeleopApp::Impl::toggleRecording(const std::optional<int>& fsm, Source source) {
   const char* who = sourceLabel(source, "Y 键");
+  const RobotConfig& ids = config.robot_config;
   ActionResult result;
   // 失败时：按键记日志，HTTP 接口由调用方（apiToggleRecord）记一条带原因的 warning。
-  if (!fsm.has_value() || *fsm != robot::kFsmTeleop) {
+  if (!fsm.has_value() || !ids.isTeleop(*fsm)) {
     if (source == Source::Controller) {
-      WBC_LOG_DEBUG(kLogTag, "{}：仅在 505 遥操状态下有效，当前 {}，忽略", who, fsmText(fsm));
+      WBC_LOG_DEBUG(kLogTag, "{}：仅在 {} 遥操状态下有效，当前 {}，忽略", who, ids.teleop,
+                    fsmText(fsm));
     }
     result.state = recorder->isRecording();
-    result.error = "仅在 505 遥操状态下可以开始或结束录制（当前 " + fsmText(fsm) + "）";
+    result.error = "仅在 " + std::to_string(ids.teleop) + " 遥操状态下可以开始或结束录制（当前 " +
+                   fsmText(fsm) + "）";
     return result;
   }
   if (recorder->isRecording()) {
@@ -1111,6 +1195,14 @@ ActionResult TeleopApp::Impl::deleteLastEpisode(Source source) {
 }
 
 void TeleopApp::Impl::onGripClick() {
+  if (old_protocol) {
+    // 旧版协议只有一种指令格式（pico_smpl），没有模式可切换。
+    if (!old_mode_notice_logged) {
+      old_mode_notice_logged = true;
+      WBC_LOG_INFO(kLogTag, "teleop_version=old：全身遥操作只有一种指令格式，忽略左手 grip 单击的模式切换");
+    }
+    return;
+  }
   mode = nextMode(mode);
   // 协议要求切换动作前停止旧发送端；新模式的 frame 维度不同，旧帧不能再用。
   publisher->stopStream();
@@ -1413,6 +1505,133 @@ api::TaskResult TeleopApp::Impl::apiGetTask() {
 }
 
 // ---------------------------------------------------------------------------
+// 头部双目相机（head_cam_source = internal）
+// ---------------------------------------------------------------------------
+// 按 H2D 的方法接收头部双目（服务开关 + RTP/H.264），并把左右眼合成 image_server 头部双目那样
+// 的一幅 1280×480 JPEG 交给采集器。合成时颜色保持原样（不做推给头显时的红蓝预交换），
+// --stream_vr 仍由采集器取头部双目，再按头显 APP 的需要交换红蓝。
+void TeleopApp::Impl::startHeadCamera() {
+  // 服务开关（关闭 video_hub、设置接收端 IP、打开 stereo_patch_pc1）会改动机器人上的服务；
+  // 没有机器人的离线测试跳过这一步，只在 5004 / 5006 端口接收。
+#ifndef WBC_OFFLINE_TEST
+  const bool switch_services = true;
+#else
+  const bool switch_services = false;
+#endif
+  // 无论接收是否启动都把采集器的头部双目来源切到本类：head_cam_source = internal 时头部双目
+  // 只来自 H2D 的方法，接收失败就记为缺图，而不是悄悄退回 image_server 的头部双目。
+  recorder->setHeadImageSource([this](std::shared_ptr<const record::ImageFrame>& frame) {
+    return latestHeadImage(frame);
+  });
+  stereo = video::startH2dStereo(config.network_interface, switch_services);
+  if (!stereo) {
+    WBC_LOG_WARN(kLogTag, "头部双目相机（internal）未就绪，头部图像将缺失");
+    return;
+  }
+  head_services_switched = switch_services;
+  head_image_running.store(true);
+  head_image_thread = std::thread([this] {
+    // 线程里任何异常都不能冒出去（那会让整个进程 abort，机器人停在遥操状态）。
+    try {
+      headImageLoop();
+    } catch (const std::exception& e) {
+      WBC_LOG_ERROR(kLogTag, "头部双目合成线程异常退出: {}", e.what());
+    } catch (...) {
+      WBC_LOG_ERROR(kLogTag, "头部双目合成线程异常退出: 未知异常");
+    }
+  });
+}
+
+void TeleopApp::Impl::stopHeadCamera() {
+  if (head_image_running.exchange(false) && head_image_thread.joinable()) {
+    head_image_thread.join();
+  }
+  if (stereo) {
+    stereo->stop();
+    stereo.reset();
+  }
+  if (head_services_switched) {
+    head_services_switched = false;
+    WBC_LOG_WARN(kLogTag, "头部双目相机（internal）：机器人上的视频服务没有恢复——video_hub 仍为关闭，"
+                          "stereo_patch_pc1 仍开启并把画面推到本机（与 h2d 模式相同，退出时不改回）");
+  }
+}
+
+// 接收器不记录帧时间：用"解码帧数是否还在增长"判断每只眼睛是否存活，
+// 停流后不再把最后一帧反复写进数据集（与 image_server 拉流的 1 秒超时一致）。
+void TeleopApp::Impl::headImageLoop() {
+  auto next = SteadyClock::now();
+  auto last_left_change = next;
+  auto last_right_change = next;
+  uint64_t last_left_frames = 0;
+  uint64_t last_right_frames = 0;
+  uint64_t composed_left = 0;
+  uint64_t composed_right = 0;
+  uint64_t stale_logs = 0;
+  while (head_image_running.load()) {
+    next += kHeadImagePeriod;
+    const auto now = SteadyClock::now();
+    if (next < now) {
+      next = now;
+    }
+
+    const video::StereoStats left = stereo->leftStats();
+    const video::StereoStats right = stereo->rightStats();
+    if (left.frames_decoded != last_left_frames) {
+      last_left_frames = left.frames_decoded;
+      last_left_change = now;
+    }
+    if (right.frames_decoded != last_right_frames) {
+      last_right_frames = right.frames_decoded;
+      last_right_change = now;
+    }
+    const bool left_alive = now - last_left_change <= kHeadImageStaleTimeout;
+    const bool right_alive = now - last_right_change <= kHeadImageStaleTimeout;
+
+    // 两只眼睛都存活且都出了新帧时才合成：一只眼睛停流后，另一只的新帧不再与冻结的旧帧拼在一起。
+    if (left_alive && right_alive && left.frames_decoded != composed_left &&
+        right.frames_decoded != composed_right) {
+      auto frame = std::make_shared<record::ImageFrame>();
+      if (app::composeHeadStereoJpeg(stereo->latestLeft(), stereo->latestRight(), frame->data,
+                                     false)) {
+        frame->receive_time_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        std::lock_guard<std::mutex> lock(head_image_mutex);
+        latest_head_image = std::move(frame);
+        composed_left = left.frames_decoded;
+        composed_right = right.frames_decoded;
+      }
+    } else if (!left_alive || !right_alive) {
+      // 任一只眼睛停流：立即作废已合成的帧，采集器随之为黑图（不再把最后一帧再多保留 1 秒）。
+      std::lock_guard<std::mutex> lock(head_image_mutex);
+      latest_head_image.reset();
+    }
+    if ((!left_alive || !right_alive) && stale_logs++ % kHeadImageStaleLogInterval == 0) {
+      WBC_LOG_WARN(kLogTag, "头部双目视频流（internal）超过 {} 秒没有新帧：左目 {}，右目 {}",
+                   kHeadImageStaleTimeout.count(), left_alive ? "正常" : "停流",
+                   right_alive ? "正常" : "停流");
+    }
+    std::this_thread::sleep_until(next);
+  }
+}
+
+// 采集器取头部双目的入口：没有合成过帧，或最近一帧已超过 1 秒时返回 false。
+bool TeleopApp::Impl::latestHeadImage(std::shared_ptr<const record::ImageFrame>& frame) const {
+  std::lock_guard<std::mutex> lock(head_image_mutex);
+  if (!latest_head_image) {
+    return false;
+  }
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch())
+          .count();
+  if (now_ns - latest_head_image->receive_time_ns > record::ImageStreamReceiver::kStaleTimeoutNs) {
+    return false;
+  }
+  frame = latest_head_image;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // 速度
 // ---------------------------------------------------------------------------
 void TeleopApp::Impl::applyVelocity(const Velocity& velocity, bool streaming) {
@@ -1433,20 +1652,23 @@ void TeleopApp::Impl::releaseVelocity() {
 }
 
 // ---------------------------------------------------------------------------
-// 801 走跑运控
+// 走跑运控
 // ---------------------------------------------------------------------------
 void TeleopApp::Impl::handleWalkRun(const vr::VrSnapshot& snapshot, bool streaming) {
   applyVelocity(velocityFromSticks(snapshot), streaming);
 }
 
 // ---------------------------------------------------------------------------
-// 505 遥操
+// 全身遥操作
 // ---------------------------------------------------------------------------
 void TeleopApp::Impl::handleTeleop(const vr::VrSnapshot& snapshot, bool streaming) {
   // _arm_loco 可同时用摇杆行走：速度与姿态输出开关无关，每周期都下发。
   // 其余模式不保留速度指令，否则运控线程会按最后一次速度一直下发。
+  // 旧版协议：遥操模式下摇杆控制左右腕（见 publishFrame），与旧版程序一致，不下发速度。
   Velocity velocity;
-  if (mode == TeleopMode::ArmLoco) {
+  if (old_protocol) {
+    releaseVelocity();
+  } else if (mode == TeleopMode::ArmLoco) {
     velocity = velocityFromSticks(snapshot);
     applyVelocity(velocity, streaming);
     if (!streaming) {
@@ -1460,8 +1682,14 @@ void TeleopApp::Impl::handleTeleop(const vr::VrSnapshot& snapshot, bool streamin
 
   if (pose_output_enabled) {
     // 重采样没有产出新结果时沿用上一帧，不重复求解。
-    if (resampler.update(snapshot.body, body) && body.present) {
-      computeFrame();
+    // 旧版协议：只用头显正在发送的数据计算新帧（刚进入遥操而头显没在发送、或中途断流时，
+    // 不用残留在快照里的旧姿态生成一帧并拿它做偏航锚点，与旧版"等待新姿态"一致）。
+    if (!old_protocol || streaming) {
+      if (resampler.update(snapshot.body, body) && body.present) {
+        computeFrame();
+      }
+    } else {
+      old_base_fresh = false;
     }
   } else if (compute_once_while_paused) {
     // 暂停期间切换了遥操模式：按新模式补算一帧（用当前最新的人体数据，不经过重采样）。
@@ -1472,7 +1700,7 @@ void TeleopApp::Impl::handleTeleop(const vr::VrSnapshot& snapshot, bool streamin
     }
   }
 
-  publishFrame();
+  publishFrame(snapshot, streaming);
   if (pose_output_enabled && frame_valid && publisher->active() && recorder->isRecording()) {
     submitRecording(velocity);
   }
@@ -1481,7 +1709,20 @@ void TeleopApp::Impl::handleTeleop(const vr::VrSnapshot& snapshot, bool streamin
 
 void TeleopApp::Impl::computeFrame() {
   bool ok = false;
-  switch (mode) {
+  if (old_protocol) {
+    // 旧版 Pose82D：24 个关节点在根坐标系中的位置 + 根四元数 + 左右腕 6 维。
+    // 根四元数做偏航锚定（进入遥操后的首帧偏航记为 0），与旧版 processTeleopPose 一致。
+    retarget::Pose82d pose = retarget::computePose82d(body);
+    const Quat root = old_yaw.apply({pose[72], pose[73], pose[74], pose[75]});
+    pose[72] = root.w;
+    pose[73] = root.x;
+    pose[74] = root.y;
+    pose[75] = root.z;
+    old_base_frame = pose;
+    old_base_fresh = true;
+    frame.assign(pose.begin(), pose.end());
+    ok = true;
+  } else switch (mode) {
     case TeleopMode::ArmLoco: {
       std::array<double, 14> arms{};
       ok = gmr.retargetArms(body, arms);
@@ -1532,14 +1773,22 @@ void TeleopApp::Impl::computeFrame() {
   frame_valid = true;
 }
 
-void TeleopApp::Impl::publishFrame() {
+void TeleopApp::Impl::publishFrame(const vr::VrSnapshot& snapshot, bool streaming) {
   if (!frame_valid) {
     return;
   }
   if (!publisher->active()) {
-    const std::string name = std::string(kStreamPrefix) + std::to_string(start_unix_seconds) +
-                             "_" + std::to_string(++stream_seq) + modeSuffix(mode);
-    if (!publisher->startStream(name)) {
+    // 旧版协议的 name 固定为 pico_smpl、frame 固定 82 维；新版协议的 name 带模式后缀。
+    std::string name = kOldStreamName;
+    bool started = false;
+    if (old_protocol) {
+      started = publisher->startStream(kOldStreamName, static_cast<size_t>(retarget::kPose82dDims));
+    } else {
+      name = std::string(kStreamPrefix) + std::to_string(start_unix_seconds) + "_" +
+             std::to_string(++stream_seq) + modeSuffix(mode);
+      started = publisher->startStream(name);
+    }
+    if (!started) {
       if (stream_failure_log.allow()) {
         WBC_LOG_ERROR(kLogTag, "开始发送 {} 失败（期间另有 {} 次失败未记录）", name,
                                stream_failure_log.takeSuppressed());
@@ -1547,11 +1796,32 @@ void TeleopApp::Impl::publishFrame() {
       return;
     }
   }
+  if (old_protocol) {
+    // 摇杆偏置只在"姿态输出开启、头显正在发送、且这一帧是新算出来的"时按当前摇杆叠加；
+    // 暂停（B 键 / /pause）或头显断流期间连同摇杆偏置一起冻结，原样重发上一拍的 frame
+    // （旧版 processTeleopPose：stream_enabled 为 false 时直接返回 last_publish_pose_）。
+    if (pose_output_enabled && streaming && old_base_fresh) {
+      const double left_x = snapshot.left.present ? snapshot.left.axis_x : 0.0;
+      const double left_y = snapshot.left.present ? snapshot.left.axis_y : 0.0;
+      const double right_x = snapshot.right.present ? snapshot.right.axis_x : 0.0;
+      const double right_y = snapshot.right.present ? snapshot.right.axis_y : 0.0;
+      const retarget::Pose82d out = retarget::applyWristJoystick(old_base_frame, left_x, left_y,
+                                                                  right_x, right_y);
+      publish_frame.assign(out.begin(), out.end());
+    }
+  } else {
+    publish_frame = frame;
+  }
   // 暂停时同样走到这里：重复发布最后一帧，帧号照常递增。
-  publisher->publish(frame);
+  publisher->publish(publish_frame);
 }
 
 void TeleopApp::Impl::submitRecording(const Velocity& velocity) {
+  if (old_protocol) {
+    // 旧版协议：数据集里的动作名固定为 "old"，actions.frame 就是发布的 82 维 frame。
+    recorder->submitFrame(kOldRecordName, publish_frame);
+    return;
+  }
   const std::string name = publisher->name();
   if (mode != TeleopMode::ArmLoco) {
     recorder->submitFrame(name, frame);
@@ -1625,7 +1895,7 @@ void TeleopApp::Impl::logStats() {
   const bool recording = recorder->isRecording();
   WBC_LOG_DEBUG(kLogTag, "周期统计：实际频率 {:.1f} Hz，模式 {}，fsm {}，帧号 {}，VR {}，"
                          "姿态输出 {}，录制 {}",
-                         hz, modeSuffix(mode), fsmText(last_fsm), frame_id,
+                         hz, old_protocol ? kOldStreamName : modeSuffix(mode), fsmText(last_fsm), frame_id,
                          streaming ? "发送中" : "未发送", pose_output_enabled ? "开" : "关",
                          recording ? "录制中" : "未录制");
   stats_start = now;

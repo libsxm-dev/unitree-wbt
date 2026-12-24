@@ -25,6 +25,10 @@ class TeleopPublisher {
   // 否则返回 false。
   bool startStream(const std::string& name);
 
+  // 开始一次新的发送，frame 长度显式指定、不检查 name 后缀（name 为空或 frame_size 为 0 时返回 false）。
+  // 用于 name 与 frame 长度都不遵循模式后缀的协议，例如旧版 Pose82D（pico_smpl / 82 维）。
+  bool startStream(const std::string& name, size_t frame_size);
+
   // 停止发送。
   void stopStream();
 

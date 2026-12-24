@@ -79,9 +79,18 @@ class Recorder {
   // 数据集存放目录（<dataset_dir>/<task_name>/<YYYY_MM_DD>），构造后不再变化。
   std::string datasetDirectory() const;
 
-  // 取图像服务某一路最近一帧完整图像的只读快照（只复制指针，不拷贝图像数据）。
+  // 取某一路最近一帧完整图像的只读快照（只复制指针，不拷贝图像数据）。
   // 语义同 ImageStreamReceiver::latestShared()：流不存在或超时未更新时返回 false。
+  // 头部双目（HeadStereo）在设置了 setHeadImageSource() 时取自该来源。
   bool latestImage(ImageId id, std::shared_ptr<const ImageFrame>& frame) const;
+
+  // 头部双目改由外部来源提供（例如 head_cam_source = internal 时 H2D 方法的双目）：
+  // source 返回最近一帧 1280×480 的头部双目 JPEG（左右并排，与 image_server 的头部双目帧同格式），
+  // 没有可用帧时返回 false。设置后录制与 latestImage(HeadStereo) 都取自它，不再取
+  // image_server 的头部双目；腕部图像与深度仍然取自 image_server。
+  // source 在采样线程 / 调用线程上执行，只应复制指针。传空表示恢复为 image_server。
+  // 应在开始录制之前调用；录制过程中更换来源时，正在排队的帧仍使用旧来源的图像。
+  void setHeadImageSource(std::function<bool(std::shared_ptr<const ImageFrame>&)> source);
 
   // 提交一帧待记录的控制指令（主循环每次下发指令后调用）。
   //   name         ：该帧下发时使用的控制模式名（actions.name）；

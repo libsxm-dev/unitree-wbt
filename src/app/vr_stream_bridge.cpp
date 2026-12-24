@@ -127,7 +127,7 @@ bool validImage(const wbc::RgbImagePtr& image) {
 }  // namespace
 
 bool composeHeadStereoJpeg(const wbc::RgbImagePtr& left, const wbc::RgbImagePtr& right,
-                           std::vector<uint8_t>& jpeg) {
+                           std::vector<uint8_t>& jpeg, bool swap_red_blue) {
   if (!validImage(left) || !validImage(right)) {
     return false;
   }
@@ -138,7 +138,7 @@ bool composeHeadStereoJpeg(const wbc::RgbImagePtr& left, const wbc::RgbImagePtr&
   resizeRgb(*left, rgb.data(), stride, kEyeWidth, kEyeHeight);
   resizeRgb(*right, rgb.data() + static_cast<size_t>(kEyeWidth) * 3, stride, kEyeWidth, kEyeHeight);
 
-  if (kSwapRedBlueForHeadsetApp) {
+  if (swap_red_blue && kSwapRedBlueForHeadsetApp) {
     logSwapOnce();
     for (size_t i = 0; i < rgb.size(); i += 3) {
       std::swap(rgb[i], rgb[i + 2]);

@@ -7,11 +7,6 @@
 
 namespace wbc::robot {
 
-// 运控状态编号。
-constexpr int kFsmTeleop = 505;    // 全身遥操作
-constexpr int kFsmWalkRun = 801;   // 走跑运控
-constexpr int kFsmWalkRun1 = 802;  // 走跑运控（备用编号）
-
 // DDS 域号（与机器人一致）。
 constexpr int kDdsDomain = 0;
 

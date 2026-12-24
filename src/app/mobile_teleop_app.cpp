@@ -19,10 +19,6 @@
 
 #include "app/mobile_teleop_app.h"
 
-#include <arpa/inet.h>
-#include <ifaddrs.h>
-#include <netinet/in.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -64,8 +60,8 @@
 #include "robot/robot_state.h"
 #include "robot/tts_worker.h"
 #include "video/h2d_stereo_receiver.h"
+#include "video/h2d_stereo_source.h"
 #include "video/vr_stream.h"
-#include "video/video_service_switcher.h"
 #include "vr/vr_state.h"
 #include "vr/xr_server.h"
 
@@ -122,6 +118,14 @@ constexpr double kG1DWaistPitchLead = 0.10;
 constexpr double kH2DWaistPitchLead = 0.10;
 // H2D 头部视频流超过这么久没有新帧，就不再把旧帧写进数据集。
 constexpr auto kStereoStaleTimeout = std::chrono::seconds(1);
+
+// 是否由程序开关机器人上的视频服务（关闭 video_hub、设置接收端 IP、打开 stereo_patch_pc1）：
+// 没有机器人的离线测试不碰这些服务。
+#ifndef WBC_OFFLINE_TEST
+constexpr bool kSwitchVideoServices = true;
+#else
+constexpr bool kSwitchVideoServices = false;
+#endif
 // 退出时回到启动姿态：目标以这个速度（最快关节，rad/s）匀速移向启动姿态，最长等待这么久。
 constexpr double kHomingSpeed = 1.0;
 constexpr auto kHomingTimeout = std::chrono::seconds(5);
@@ -207,29 +211,6 @@ manip::ArmControllerConfig makeArmControllerConfig(RobotType robot, EefType eef)
   config.head_velocity_limit = kHeadVelocityLimit;
   return config;
 }
-
-#ifndef WBC_OFFLINE_TEST
-// 网卡名对应的 IPv4 地址；找不到时返回空串。
-std::string interfaceIpv4(const std::string& name) {
-  ifaddrs* list = nullptr;
-  std::string ip;
-  if (::getifaddrs(&list) == 0) {
-    for (const ifaddrs* it = list; it != nullptr; it = it->ifa_next) {
-      if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET || name != it->ifa_name) {
-        continue;
-      }
-      char buffer[INET_ADDRSTRLEN] = {};
-      const auto* address = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
-      if (::inet_ntop(AF_INET, &address->sin_addr, buffer, sizeof(buffer)) != nullptr) {
-        ip = buffer;
-      }
-      break;
-    }
-    ::freeifaddrs(list);
-  }
-  return ip;
-}
-#endif
 
 // 解码一幅 JPEG 为 RGB 图像；失败返回空指针。
 wbc::RgbImagePtr decodeRgb(const std::vector<uint8_t>& jpeg) {
@@ -639,32 +620,9 @@ void MobileTeleopApp::Impl::startVideo() {
   }
 
   if (config.robot == RobotType::H2D) {
-    // 头部双目推流：关闭 video_hub → 把接收端 IP 设为本机 → 打开（必要时重启）stereo_patch_pc1。
-    #ifndef WBC_OFFLINE_TEST
-    video::VideoServiceSwitcher switcher;
-    if (!switcher.disableVideoHub()) {
-      WBC_LOG_WARN(kLogTag, "关闭 video_hub 服务失败，头部双目推流可能受影响");
-    }
-    const std::string ip = interfaceIpv4(config.network_interface);
-    bool changed = false;
-    if (ip.empty()) {
-      WBC_LOG_WARN(kLogTag, "找不到网卡 {} 的 IPv4 地址，跳过推流接收端 IP 的配置",
-                   config.network_interface);
-    } else if (!switcher.setReceiverIp(ip, &changed)) {
-      WBC_LOG_WARN(kLogTag, "把推流接收端 IP 设为 {} 失败", ip);
-    }
-    if (changed && !switcher.disableStereoPatch()) {
-      WBC_LOG_WARN(kLogTag, "重启 stereo_patch_pc1 前关闭服务失败");
-    }
-    if (!switcher.enableStereoPatch()) {
-      WBC_LOG_WARN(kLogTag, "打开 stereo_patch_pc1 服务失败，头部双目图像将缺失");
-    }
-    #endif
-    stereo = std::make_unique<video::H2dStereoReceiver>(video::StereoConfig{});
-    if (!stereo->start()) {
-      WBC_LOG_WARN(kLogTag, "H2D 头部双目视频流接收未启动，头部图像将缺失");
-      stereo.reset();
-    }
+    // 头部双目推流：关闭 video_hub → 把接收端 IP 设为本机 → 打开（必要时重启）stereo_patch_pc1，
+    // 然后在 5004 / 5006 端口接收（wbc 的 head_cam_source = internal 走同一套流程）。
+    stereo = video::startH2dStereo(config.network_interface, kSwitchVideoServices);
   }
 
   image_running.store(true);
@@ -900,7 +858,7 @@ void MobileTeleopApp::Impl::shutdown() {
   if (started) {
     // 末端回到全身遥操作中 801 运控定义的末端状态。
     if (hand_controller) {
-      hand_controller->applyFsmPreset(robot::kFsmWalkRun);
+      hand_controller->applyFsmPreset(eef::FsmPreset::WalkRun);
       if (eef::isGripperEef(config.eef)) {
         WBC_LOG_INFO(kLogTag, "退出：夹爪没有预设，保持当前位置（eef={}）", toString(config.eef));
       } else {

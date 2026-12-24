@@ -1,6 +1,7 @@
 # video 模块：H2D 头部双目 RTP/H264 视频流接收与视频服务开关。
 add_library(wbc_video STATIC
   h2d_stereo_receiver.cpp
+  h2d_stereo_source.cpp
   video_service_switcher.cpp
   vr_stream.cpp)
 target_link_libraries(wbc_video PUBLIC wbc_options wbc_thirdparty wbc_common wbc_robot)

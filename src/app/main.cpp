@@ -3,12 +3,13 @@
 // 启动顺序：
 //   1. 宽松预扫描 --log_dir / --log_level 并初始化日志（保证任何情况下都留下日志文件）；
 //   2. 严格解析命令行（parseArgs 失败时记 error 并以非 0 退出）；
+//      wbc 模式再读取 configs/robot.config（运控编号、头部双目相机来源），无效时拒绝启动；
 //   3. 注册 SIGINT / SIGTERM 处理函数（只置原子标志）并忽略 SIGPIPE；
 //   4. 按 --robot 选择主程序：wbc 用 TeleopApp（全身遥操作），g1d / h2d 用 MobileTeleopApp；
 //      两者同时在独立线程上启动 HTTP 接口并运行 50 Hz 主循环；
 //      信号到来后由监视线程调用 requestStop()；
-//   5. 主循环退出后调用 TeleopApp::shutdown() 做有序收尾（清零速度、停止 505 发送流、
-//      机器人处于 505 时切回 801、末端下发 801 预设、保存录制、停止各工作线程）；
+//   5. 主循环退出后调用 TeleopApp::shutdown() 做有序收尾（清零速度、停止遥操作发送流、
+//      机器人处于全身遥操作时切回走跑运控、末端下发走跑运控预设、保存录制、停止各工作线程）；
 //      收尾期间再按一次 Ctrl+C 会强制结束其中的等待。
 //
 // 退出方式：收尾完成后不析构 TeleopApp，直接用 std::_Exit() 结束进程。
@@ -40,6 +41,7 @@ constexpr const char* kLogTag = "app";
 constexpr int kExitOk = 0;
 constexpr int kExitStartFailed = 1;
 constexpr int kExitBadArguments = 2;
+constexpr int kExitBadRobotConfig = 3;
 
 // 信号处理函数只置这个计数（异步信号安全）；监视线程看到后先调用 TeleopApp::requestStop()，
 // 第二次及以后的信号再调用 requestAbort()，让收尾中的等待立即结束。
@@ -64,7 +66,7 @@ void prescanLogOptions(int argc, char** argv, std::string& log_dir, std::string&
 
 // 启动与退出日志共用的配置摘要。
 std::string describeConfig(const wbc::AppConfig& config, const std::string& log_file) {
-  return "robot=" + std::string(wbc::toString(config.robot)) +
+  std::string summary = "robot=" + std::string(wbc::toString(config.robot)) +
          "，use_waist=" + (config.use_waist ? "true" : "false") +
          "，use_head=" + (config.use_head ? "true" : "false") +
          "，stream_vr=" + (config.stream_vr ? "true" : "false") +
@@ -75,6 +77,14 @@ std::string describeConfig(const wbc::AppConfig& config, const std::string& log_
          "，task_name=" + config.task_name + "，total=" +
          std::to_string(config.total_episodes) + "，log_dir=" + config.log_dir +
          "，网卡=" + config.network_interface + "，日志文件=" + log_file;
+  if (config.robot == wbc::RobotType::Wbc) {
+    const wbc::RobotConfig& robot = config.robot_config;
+    summary += "，robot.config=" + robot.model + "（走跑 " + std::to_string(robot.walk_run) +
+               "，遥操 " + std::to_string(robot.teleop) + "，head_cam_source " +
+               wbc::toString(robot.head_cam_source) + "，teleop_version " +
+               wbc::toString(robot.teleop_version) + "）";
+  }
+  return summary;
 }
 
 // 结束进程：刷盘日志与标准输出后直接退出，不运行任何析构（原因见文件头）。
@@ -106,6 +116,18 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     WBC_LOG_ERROR(kLogTag, "参数解析失败: {}", e.what());
     finish(kExitBadArguments);
+  }
+
+  // wbc 模式的运控编号与头部双目相机来源：每次启动都从 configs/robot.config 读取。
+  // 文件缺失或内容无效时拒绝启动——运控编号配错会让程序把机器人切到意料之外的状态。
+  // g1d / h2d 没有运控状态，不读这个文件。
+  if (config.robot == wbc::RobotType::Wbc) {
+    try {
+      config.robot_config = wbc::loadRobotConfig(wbc::robotConfigPath());
+    } catch (const std::exception& e) {
+      WBC_LOG_ERROR(kLogTag, "机器人配置无效，程序不会启动: {}", e.what());
+      finish(kExitBadRobotConfig);
+    }
   }
 
   const std::string summary = describeConfig(config, log_file);

@@ -14,8 +14,6 @@
 namespace wbc::eef {
 namespace detail {
 
-bool isWalkRunFsm(int fsm_id) { return fsm_id == kFsmWalkRun || fsm_id == kFsmWalkRun1; }
-
 bool RateLimiter::allow(std::chrono::milliseconds interval) {
   const auto now = std::chrono::steady_clock::now();
   if (first_ || now - last_ >= interval) {
@@ -81,15 +79,9 @@ void ControllerBase::applyRetargeted(hand::HandSide side, const hand::HandComman
   onRetargeted(side, command.q.data(), retarget_size_);
 }
 
-void ControllerBase::applyFsmPreset(int fsm_id) {
+void ControllerBase::applyFsmPreset(FsmPreset preset) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (isWalkRunFsm(fsm_id)) {
-    onPreset(true);
-  } else if (fsm_id == kFsmTeleop) {
-    onPreset(false);
-  } else {
-    WBC_LOG_DEBUG(kLogTag, "末端 {}：运控编号 {} 没有预设姿态，不动作", toString(eef_), fsm_id);
-  }
+  onPreset(preset == FsmPreset::WalkRun);
 }
 
 }  // namespace detail
@@ -102,7 +94,7 @@ class EmptyHandController final : public HandController {
   bool supportsRetargeting() const final { return false; }
   void applyTriggers(double /*left*/, double /*right*/) final {}
   void applyRetargeted(hand::HandSide /*side*/, const hand::HandCommand& /*command*/) final {}
-  void applyFsmPreset(int /*fsm_id*/) final {}
+  void applyFsmPreset(FsmPreset /*preset*/) final {}
 };
 
 std::unique_ptr<HandController> makeEmptyController() {

@@ -154,13 +154,25 @@ TeleopPublisher::TeleopPublisher() : impl_(std::make_unique<Impl>()) { impl_->op
 TeleopPublisher::~TeleopPublisher() = default;
 
 bool TeleopPublisher::startStream(const std::string& name) {
-  Impl& s = *impl_;
-  std::lock_guard<std::mutex> lock(s.mutex);
   const size_t frame_size = frameSizeForName(name);
   if (frame_size == 0) {
     WBC_LOG_WARN(kLogTag, "startStream 拒绝非法 name: \"{}\"（后缀必须是 _robot / _smpl_stable "
                           "/ _smpl_fast / _arm_loco）",
                  name);
+    return false;
+  }
+  return startStream(name, frame_size);
+}
+
+bool TeleopPublisher::startStream(const std::string& name, size_t frame_size) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> lock(s.mutex);
+  if (name.empty()) {
+    WBC_LOG_WARN(kLogTag, "startStream 拒绝空的 name（frame 长度 {}）", frame_size);
+    return false;
+  }
+  if (frame_size == 0) {
+    WBC_LOG_WARN(kLogTag, "startStream 拒绝非法的 frame 长度 0（name=\"{}\"）", name);
     return false;
   }
   if (!s.channel_ready) {

@@ -20,6 +20,8 @@
 
 #include <string>
 
+#include "common/robot_config.h"
+
 namespace wbc {
 
 // 末端执行器类型。
@@ -57,6 +59,10 @@ struct AppConfig {
 
   // DDS 使用的网卡名，不属于命令行参数：默认 eth0，可用环境变量 WBC_NET_INTERFACE 覆盖。
   std::string network_interface = "eth0";
+
+  // 机器人型号配置（运控编号、头部双目相机来源），不属于命令行参数：wbc 模式由 main 在
+  // 启动时从 configs/robot.config 读入；g1d / h2d 不读该文件，保持默认取值。
+  RobotConfig robot_config;
 };
 
 // 解析命令行。参数非法时抛出 std::invalid_argument（消息可直接展示给用户）。
