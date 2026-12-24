@@ -36,7 +36,6 @@ add_library(wbc_zlib STATIC
   ${WBC_ZLIB_DIR}/uncompr.c
   ${WBC_ZLIB_DIR}/zutil.c)
 target_include_directories(wbc_zlib PUBLIC ${WBC_ZLIB_DIR})
-target_compile_options(wbc_zlib PRIVATE -w)
 set_target_properties(wbc_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # CycloneDDS（C API）
@@ -96,3 +95,12 @@ foreach(module ${WBC_MODULES})
   endif()
 endforeach()
 
+option(WBC_BUILD_SERVICES "Build integrated image_server service" ON)
+if(WBC_BUILD_SERVICES)
+  add_subdirectory(services/image_server)
+endif()
+
+option(WBC_BUILD_REMOTE_START "Build the remote_start launcher" ON)
+if(WBC_BUILD_REMOTE_START)
+  add_subdirectory(services/remote_start)
+endif()
