@@ -31,6 +31,19 @@ int64_t steadyNowNs() {
       .count();
 }
 
+// 校验全身关节位置与四元数均为有限数值。
+bool isValidBody(const vr::BodyState& body) {
+  if (!body.present) {
+    return false;
+  }
+  for (std::size_t i = 0; i < vr::kBodyJointCount; ++i) {
+    if (!isFinite(body.positions[i]) || !isFinite(body.orientations[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 vr::BodyState interpolate(const vr::BodyState& a, const vr::BodyState& b, double alpha) {
   vr::BodyState out;
   out.present = true;
@@ -58,6 +71,8 @@ void BodyResampler::reset() {
   last_output_ = {};
   next_target_ns_ = 0;
   last_new_data_ns_ = 0;
+  last_invalid_warn_ns_ = 0;
+  last_reset_warn_ns_ = 0;
 }
 
 bool BodyResampler::update(const vr::BodyState& latest, vr::BodyState& out) {
@@ -67,9 +82,34 @@ bool BodyResampler::update(const vr::BodyState& latest, vr::BodyState& out) {
     out = last_output_;
     return false;
   }
+  if (!isValidBody(latest)) {
+    if (last_invalid_warn_ns_ == 0 || now_ns - last_invalid_warn_ns_ >= kNanosecondsPerSecond) {
+      WBC_LOG_WARN(kTag, "全身动捕数据含 NaN/Inf，丢弃本帧避免污染重采样器");
+      last_invalid_warn_ns_ = now_ns;
+    }
+    out = last_output_;
+    return false;
+  }
 
   if (!has_prev_) {
     has_prev_ = true;
+    prev_ = latest;
+    curr_ = latest;
+    last_output_ = latest;
+    next_target_ns_ = latest.timestamp_ns + step_ns_;
+    last_new_data_ns_ = now_ns;
+    out = latest;
+    return true;
+  }
+
+  // VR 时间戳倒退时（如头显重连或时钟重置）重新锚定重采样器。
+  if (latest.timestamp_ns < curr_.timestamp_ns) {
+    if (last_reset_warn_ns_ == 0 || now_ns - last_reset_warn_ns_ >= kNanosecondsPerSecond) {
+      WBC_LOG_WARN(kTag,
+                   "全身动捕时间戳倒退（curr={} -> latest={}），重新锚定重采样器",
+                   curr_.timestamp_ns, latest.timestamp_ns);
+      last_reset_warn_ns_ = now_ns;
+    }
     prev_ = latest;
     curr_ = latest;
     last_output_ = latest;

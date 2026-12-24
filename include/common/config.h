@@ -2,28 +2,34 @@
 // 运行配置与命令行解析。
 //
 // 命令行只允许以下参数（其它任何参数都会报错退出）：
-//   --eef           末端类型：dex1 | dex1_internal | dex3 | brainco | inspire_ftp | inspire_dfx | none
-//   --control_mode  末端控制方式：controller（手柄 trigger）| hand（手势），默认 controller
-//   --name          505 运控控制模式：_robot | _smpl_stable | _smpl_fast | _arm_loco，默认 _arm_loco
-//   --dataset_dir   数据集根目录，默认 <工程目录>/datasets
-//   --task_name     任务名称
-//   --task_goal     任务目标
-//   --log_dir       日志目录，默认 <工程目录>/logs
-//   --log_level     日志级别：info | debug，默认 info
-//   --total         该任务的目标 episode 数量（非负整数，默认 0）。只用于 HTTP 接口
-//                   get_task 的返回值，不参与任何控制或录制逻辑。
-//   --robot         遥操模式：wbc（全身遥操作，默认）| g1d | h2d
-//   --use_waist     启用腰部俯仰电机（仅 g1d / h2d 有效）。不带取值的开关。
-//   --use-head      头部电机跟随人的头部运动（仅 h2d 有效）。不带取值的开关；不加时头部电机保持在 0 位。
-//   --vr_net        XRoboToolkit 设备发现使用的网卡名；不加时使用 DDS 的网卡。
-//   --stream_vr     与 XRoboToolkit 连接后，把头部双目视频流推给 VR。不带取值的开关。
+//   --eef             末端类型：dex1 | dex1_internal | dex3 | brainco | inspire_ftp | inspire_dfx | inspire_h1 | none
+//                     （回放模式下另可选 auto，按数据集记录的末端类型自动匹配）
+//   --control_mode    末端控制方式：controller（手柄 trigger）| hand（手势），默认 controller
+//   --name            505 运控控制模式：_robot | _smpl_stable | _smpl_fast | _arm_loco，默认 _arm_loco
+//   --dataset_dir     数据集根目录，默认 <工程目录>/datasets
+//   --task_name       任务名称
+//   --task_goal       任务目标
+//   --log_dir         日志目录，默认 <工程目录>/logs
+//   --log_level       日志级别：info | debug，默认 info
+//   --total           该任务的目标 episode 数量（非负整数，默认 0）。只用于 HTTP 接口
+//                     get_task 的返回值，不参与任何控制或录制逻辑。
+//   --robot           遥操模式：wbc（全身遥操作，默认）| g1d | h2d
+//   --use_waist       启用腰部俯仰电机（仅 g1d / h2d 有效）。不带取值的开关。
+//   --use-head        头部电机跟随人的头部运动（仅 h2d 有效）。不带取值的开关；不加时头部电机保持在 0 位。
+//   --vr_net          XRoboToolkit 设备发现使用的网卡名；不加时使用 DDS 的网卡。
+//   --stream_vr       与 XRoboToolkit 连接后，把头部双目视频流推给 VR。不带取值的开关。
+//   --replay          回放一条已录制的 MCAP episode（仅支持 --robot wbc）。不带取值的开关。
+//   --replay_check    离线校验 MCAP episode 元数据与帧结构后直接退出，不连接机器人。不带取值的开关。
+//   --replay_episode  指定要回放或校验的 MCAP 文件路径；不指定时取当前任务目录下最新的 .mcap 文件。
+//   --replay_mode     回放数据源：action（默认，回放 actions）| state（回放 states.robot_q_current）。
+//   --replay_hz       回放发布频率（(0, 200] 浮点数，默认 30.0 Hz）。
 
 #include <string>
 
 namespace wbc {
 
 // 末端执行器类型。
-enum class EefType { None, Dex1, Dex1Internal, Dex3, Brainco, InspireFtp, InspireDfx };
+enum class EefType { None, Dex1, Dex1Internal, Dex3, Brainco, InspireFtp, InspireDfx, InspireH1 };
 
 // 末端控制方式。
 enum class ControlMode { Controller, Hand };
@@ -57,6 +63,14 @@ struct AppConfig {
 
   // DDS 使用的网卡名，不属于命令行参数：默认 eth0，可用环境变量 WBC_NET_INTERFACE 覆盖。
   std::string network_interface = "eth0";
+
+  // 回放参数（仅在 replay 或 replay_check 为 true 时生效）。
+  bool replay = false;
+  bool replay_check = false;
+  bool eef_auto = false;
+  std::string replay_episode;
+  std::string replay_mode = "action";
+  double replay_hz = 30.0;
 };
 
 // 解析命令行。参数非法时抛出 std::invalid_argument（消息可直接展示给用户）。
