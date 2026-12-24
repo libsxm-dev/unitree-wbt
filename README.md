@@ -1,15 +1,17 @@
 # Unitree Whole-Body Teleoperation
 
-This project provides a whole-body data collection solution for Unitree teleoperation using Pico VR together with the XRoboToolkit software for Pico VR. It currently supports the Unitree G1 and Unitree G1+ humanoid robots. This project is intended to be used with the whole-body teleoperation controller. Please ensure that the robot firmware version is >= 1.5.8. This project need to be used with [image_server](https://github.com/libsxm-dev/image_server.git).
+This project provides a whole-body data collection and episode replay solution for Unitree teleoperation using Pico VR together with the XRoboToolkit software for Pico VR. It currently supports the Unitree G1 and Unitree G1+ humanoid robots (as well as G1D and H2D mobile manipulation teleoperation). Ensure that the robot firmware version is >= 1.5.8 when using the whole-body teleoperation controller. Camera streaming for recording and VR preview is provided by the integrated [`services/image_server`](services/image_server/README.md) service.
 
 ## Directory Structure
 
 | Path | Contents |
 |---|---|
 | `include/` | Interface header files for each module |
-| `src/` | Source code for VR communication, joint remapping, and other functions |
-| `libs/` | Third-party dependencies |
+| `src/` | Source code for VR communication, retargeting, recording, replay, and robot control |
+| `services/image_server/` | Integrated camera capture, UDP `8823` recording streamer, and PICO H.264 server |
+| `libs/` | Bundled third-party dependencies (`unitree_sdk2`, `turbojpeg`, `realsense2`, `spdlog`, `nlohmann`, `httplib`, `mcap`, `zlib`, `inspire_idl`) |
 | `assets/` | Robot models |
+| `build.sh` | Convenience CMake Release build script |
 
 Module breakdown:
 
@@ -26,16 +28,30 @@ Module breakdown:
 | `manip` | Lowcmd arm control (250 Hz), arm gravity-compensation torque, and wrist forward kinematics |
 | `mobile` | Chassis, lift column, and waist pitch control |
 | `video` | H2D head stereo RTP/H.264 video reception, video service control, and unicast of the head stereo stream to VR using the image_server protocol |
-| `app` | Main program: 50 Hz main loop that connects the modules above |
+| `app` | Main program: 50 Hz teleoperation loop and MCAP episode replay / offline check entrypoint |
 
 ## Build
 
+Standard CMake workflow (builds both `wbc_pico_teleop_cpp` and `services/image_server/image_server`):
+
 ```bash
 git clone https://github.com/libsxm-dev/unitree-wbt.git
+cd unitree-wbt
 mkdir build && cd build && cmake .. && make -j8
 ```
 
-> Requires CMake >= 3.16 and a compiler with C++17 support. Supports x86_64 and aarch64.
+Or using the convenience wrapper script:
+
+```bash
+./build.sh
+```
+
+> - Requires CMake >= 3.16 and a C++17 compiler on `x86_64` or `aarch64` Linux.
+> - Optional system packages:
+>   - `libavcodec-dev libavutil-dev libswscale-dev` (`pkg-config`): enables H.264 VR / PICO video streaming in `wbc_video` and `image_server` (automatically skipped if absent).
+>   - `libzstd-dev`: enables lossless Zstd depth compression in `image_server` (falls back to raw Z16 if absent).
+>   - `libudev-dev libusb-1.0-0-dev`: required by the bundled librealsense2 library used by image_server.
+> - Pass `-DWBC_BUILD_SERVICES=OFF` to `cmake` to build only `wbc_pico_teleop_cpp` without `services/image_server`.
 
 ## Launch
 
@@ -51,23 +67,47 @@ cd build
 
 | Argument | Values | Default | Description |
 |---|---|---|---|
-| `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `none` | `none` | End-effector type |
+| `--eef` | `dex1` / `dex1_internal` / `dex3` / `brainco` / `inspire_ftp` / `inspire_dfx` / `inspire_h1` / `none` / `auto` | `none` | End-effector type (`auto` is valid only with `--replay` or `--replay_check`) |
 | `--control_mode` | `controller` / `hand` | `controller` | End-effector control method: VR controller or hand gesture |
-| `--name` | `_robot` / `_smpl_stable` / `_smpl_fast` / `_arm_loco` | `_arm_loco` | 505 control mode |
-| `--dataset_dir` | Absolute path | `<project directory>/datasets` | Dataset root directory |
+| `--name` | `robot` / `smpl_stable` / `smpl_fast` / `arm_loco` (optional leading `_`) | `_arm_loco` | 505 control mode |
+| `--dataset_dir` | Directory path | `<project directory>/datasets` | Dataset root directory |
 | `--task_name` | Non-empty string | `default_task` | Task name |
 | `--task_goal` | Non-empty string | `default_goal` | Task goal |
-| `--log_dir` | Absolute path | `<project directory>/logs` | Log directory |
+| `--log_dir` | Directory path | `<project directory>/logs` | Log directory |
 | `--log_level` | `info` / `debug` | `info` | Log level |
 | `--total` | Non-negative integer | `0` | Target number of episodes for the task; only returned by the `get_task` endpoint |
 | `--robot` | `wbc` / `g1d` / `h2d` | `wbc` | Teleoperation mode: whole-body teleoperation / G1D / H2D |
 | `--use-head` | / | Disabled | Make the head motors follow the operator's head movement (only effective for `h2d`). Without this option, the head motors remain at the zero position |
+| `--use_waist` | / | Disabled | Enable waist pitch control on `g1d` / `h2d` |
 | `--vr_net` | Network interface name | DDS network interface | Network interface used for VR device discovery |
 | `--stream_vr` | / | Disabled | Send the head stereo video stream to VR after connecting to VR |
+| `--replay` | / | Disabled | Replay a recorded MCAP episode on `--robot wbc` |
+| `--replay_check` | / | Disabled | Validate a recorded MCAP episode offline and exit without connecting to DDS or controlling the robot |
+| `--replay_episode` | `.mcap` file path | Latest `.mcap` under `<dataset_dir>/<task_name>/<YYYY_MM_DD>/` | Specific MCAP episode file to replay or check |
+| `--replay_mode` | `action` / `state` | `action` | Replay recorded `actions` (`_arm_loco` / `_robot` / `_smpl_stable` / `_smpl_fast`) or `states.robot_q_current` (`_robot`) |
+| `--replay_hz` | Float in `(0, 200]` | `30` | Replay command publishing rate in Hz (matches default 30 Hz recording rate) |
 
 > Set the DDS network interface with the `WBC_NET_INTERFACE` environment variable. The default is `eth0`.
 
-> `--control_mode hand` supports all end-effector types. For the `dex1` gripper, the distance between the thumb and index finger is mapped to the gripper opening.
+> `--control_mode hand` supports all end-effector types except `inspire_h1` (which supports VR controller triggers and episode replay). For the `dex1` and `dex1_internal` grippers, the distance between the thumb and index finger is mapped to the gripper opening.
+
+### Episode Replay & Offline Check
+
+Offline episode validation (never initializes DDS or moves the robot):
+
+```bash
+./build/wbc_pico_teleop_cpp --replay_check --eef auto --replay_episode ./datasets/pick_cube/2026_05_01/episode_0000.mcap
+```
+
+Live replay on Unitree G1 / G1+ (`--robot wbc` only; robot must start in FSM `801`, `802`, or `505`):
+
+```bash
+./build/wbc_pico_teleop_cpp --replay --eef auto --replay_episode ./datasets/pick_cube/2026_05_01/episode_0000.mcap --replay_mode action --replay_hz 30
+```
+
+- Supports all upstream 505 action modes recorded in `actions.name`: `_arm_loco` (14-dim arm pose via `rt/fsm/teleop/cmd` + 3-dim `vx, vy, vyaw` velocity), `_robot` (36-dim), `_smpl_stable` (72-dim), and `_smpl_fast` (72-dim), as well as `--replay_mode state` (`states.robot_q_current` 36-dim).
+- Unsupported combinations (`--robot g1d`, `--robot h2d`, `--eef dex1`, `--eef dex1_internal`, or mismatched `--eef`) are rejected before DDS initialization or motion.
+- On completion, error, or `Ctrl+C`, replay stops velocity commands, stops the 505 stream, and restores the pre-replay locomotion state (`801` / `802`) with actual `rt/sportmodestate` readback confirmation.
 
 ### Button Reference
 
@@ -98,7 +138,7 @@ In G1D/H2D teleoperation mode:
 
 ### HTTP API
 
-Once the main program starts, it serves an HTTP API on `0.0.0.0:8085` (no extra argument needed). Callers must be on the same LAN as this device, for example `http://192.168.123.164:8085/api/wbc/...`. See [API.md](API.md) for the full description.
+Once the main program starts in teleoperation mode, it serves an HTTP API on `0.0.0.0:8085` (no extra argument needed). Callers must be on the same LAN as this device, for example `http://192.168.123.164:8085/api/wbc/...`. See [API.md](API.md) for the full description.
 
 | Method | Endpoint | Action |
 |---|---|---|
@@ -136,8 +176,8 @@ Per-frame fields:
 |---|---|
 | `idx` | Frame index, incrementing continuously from 0 |
 | `sample_time_ns` | Timestamp |
-| `colors` | RGB image data from each camera: `color_0` is the left head camera, `color_1` the right head camera, `color_2` the left wrist camera, and `color_3` the right wrist camera. JPEG data is base64-encoded. |
-| `depths` | `depth_0` is left wrist depth and `depth_1` is right wrist depth. Each item has the form `{encoding, width, height, channels, data}`. The encoding is selected automatically for each frame according to the format broadcast by image_server (uncompressed streams are encoded as 16-bit PNG; zstd streams are stored as-is). See below for the meaning of `encoding`. |
+| `colors` | RGB image data from each camera: `color_0` is the left head camera (or D435i head RGB), `color_1` the right head camera (black when `head_mode` is `d435i`), `color_2` the left wrist camera, and `color_3` the right wrist camera. JPEG data is base64-encoded. |
+| `depths` | `depth_0` is left wrist depth and `depth_1` is right wrist depth (or D435i head depth when `head_mode` is `d435i`). Each item has the form `{encoding, width, height, channels, data}`. The encoding is selected automatically for each frame according to the format sent by `image_server` (uncompressed streams are encoded as 16-bit PNG; zstd streams are stored as-is). See below for the meaning of `encoding`. |
 | `states.robot_q_current` | 36 dimensions: 7 for odometry (position 3 + quaternion 4, w, x, y, z) + positions of 29 joints |
 | `states.hand_state` | End-effector state; dimensions depend on the end-effector type |
 | `states.imu` | Torso and pelvis IMU: `torso_imu` comes from `rt/secondary_imu`, `pelvis_imu` from `imu_state` of `rt/lowstate`. Each has 13 dimensions in the same order: 0-3 quaternion (w, x, y, z), 4-6 gyroscope, 7-9 accelerometer, 10-12 Euler angles (roll, pitch, yaw). An array is filled with zeros while its source has not been received yet |
@@ -149,50 +189,51 @@ Per-frame fields:
 Notes:
 
 - The decoded stereo head image (1280×480) is split into left and right images and re-encoded as two 640×480 JPEGs.
-- The depth encoding is selected automatically for each frame according to the format broadcast by image_server. Both encodings may appear in the same dataset:
+- The depth encoding is selected automatically for each frame according to the format sent by [`services/image_server`](services/image_server/README.md). Both encodings may appear in the same dataset:
 
   | `encoding` | Contents of `data` |
   |---|---|
-  | `png` | When [image_server](https://github.com/libsxm-dev/image_server.git) sends uncompressed raw Z16, the collector encodes it as a 16-bit lossless PNG using the PNG16 encoder (`encodePng16`, zlib). Decoding produces 640×480 little-endian uint16 values (unit: 0.1 mm), totaling 614400 bytes. |
-  | `zstd` | When [image_server](https://github.com/libsxm-dev/image_server.git) sends a zstd-compressed frame (starting with the 4 bytes `28 B5 2F FD`, about 130–160 KB per frame), the zstd bytes are stored as-is. The reader can decompress them to the same 640×480 little-endian uint16 values. |
+  | `png` | When `image_server` sends uncompressed raw Z16, the collector encodes it as a 16-bit lossless PNG using the PNG16 encoder (`encodePng16`, zlib). Decoding produces 640×480 little-endian uint16 values (unit: 0.1 mm on D405, 1 mm on D435i), totaling 614400 bytes. |
+  | `zstd` | When `image_server` sends a zstd-compressed frame (starting with the 4 bytes `28 B5 2F FD`, about 130–160 KB per frame), the zstd bytes are stored as-is. The reader can decompress them to the same 640×480 little-endian uint16 values. |
 
-> To collect a depth video stream, it is recommended to compress the depth video stream with zstd in [image_server](https://github.com/libsxm-dev/image_server.git) before streaming it. This project will capture the compressed data stream directly. Collecting an uncompressed stream may cause disk writing to fall behind the capture frame rate and result in dropped frames.
+> To collect depth streams reliably without disk write drops, keep `depth_zstd_level` >= 1 (default `1`) in `services/image_server/configs/camera.config` and ensure `libzstd-dev` is present when building `image_server`.
 
 ## Supported End Effectors
 
 | `--eef` | Command topic | Controller | Hand gesture | Data dimensions | Notes |
 |---|---|---|---|---|---|
 | `none` | None | — | — | 0 | No end-effector / dummy hand |
-| `dex1` | `rt/dex1/{left,right}/cmd` | Supported | Supported | 2 | Externally routed gripper cables |
-| `dex1_internal` | `rt/hand_sdk` | Supported | Supported | 2 | Internally routed gripper cables |
+| `dex1` | `rt/hand_sdk` on `wbc`; `rt/dex1/{left,right}/cmd` on `g1d`/`h2d` | Supported | Supported | 2 | Externally routed gripper cables |
+| `dex1_internal` | `rt/hand_sdk` on `wbc`; `rt/lowcmd` on `g1d`/`h2d` | Supported | Supported | 2 | Internally routed gripper cables |
 | `dex3` | `rt/dex3/{left,right}/cmd` | Supported (proportional closure) | Supported (7 joint angles, rad) | 14 | |
 | `brainco` | `rt/brainco/{left,right}/cmd` | Supported | Supported (6 dimensions, 0 open, 1 closed) | 12 | |
 | `inspire_ftp` | `rt/inspire_hand/ctrl/{l,r}` | Supported | Supported (6 dimensions, 1 open, 0 closed) | 12 | |
 | `inspire_dfx` | Same as `inspire_ftp` | Supported | Supported | 12 | |
+| `inspire_h1` | `rt/inspire_h1/{left,right}/cmd` | Supported | — | 12 | `unitree_go::MotorCmds_` (6 per side, 1 open, 0 closed); supports controller trigger and replay |
 
 ## Data Collection Procedure
 
 ### Compile and Run the Program
 
-1. Download this project to the robot's NX board and build it.
+1. Download this project to the robot's NX board and build it:
 
    ```bash
    git clone https://github.com/libsxm-dev/unitree-wbt.git
+   cd unitree-wbt
    mkdir build && cd build && cmake .. && make -j8
    ```
 
-2. Run the [image_server](https://github.com/libsxm-dev/image_server.git) and the main program according to the end-effector type and operation method. In `image_server/config/camera.config`, set the `target` field to `127.0.0.1` so that the video stream is unicast to the data collection program.
+2. Edit `services/image_server/configs/camera.config` for your head and wrist camera setup (`target` defaults to `"127.0.0.1"` on UDP port `8823`; see [`services/image_server/README.md`](services/image_server/README.md)), then start `image_server` and `wbc_pico_teleop_cpp`:
 
    ```bash
-   cd image_server/build
-   ./image_server
+   ./build/services/image_server/image_server
    ```
 
    In another terminal:
 
    ```bash
-   ./wbc_pico_teleop_cpp --eef dex1_internal --control_mode controller # Use the controller to operate the gripper
-   ./wbc_pico_teleop_cpp --eef brainco --control_mode hand --name _smpl_stable # Use hand gestures to operate the BrainCo dexterous hand
+   ./build/wbc_pico_teleop_cpp --eef dex1_internal --control_mode controller # Use the controller to operate the gripper
+   ./build/wbc_pico_teleop_cpp --eef brainco --control_mode hand --name _smpl_stable # Use hand gestures to operate the BrainCo dexterous hand
    ```
 
    When ready, use the remote controller to switch the robot to locomotion control.
